@@ -34,7 +34,8 @@ impl Pcm {
     unsafe fn fill(&mut self, wanted: i64) -> Result<()> {
         while !self.finished && self.at + self.have() < wanted + 2 {
             let (mut flags, mut time, mut sample) = (0u32, 0i64, None);
-            if self.source.ReadSample(AUDIO, 0, None, Some(&mut flags), Some(&mut time), Some(&mut sample)).is_err() {
+            if let Err(err) = self.source.ReadSample(AUDIO, 0, None, Some(&mut flags), Some(&mut time), Some(&mut sample)) {
+                crate::log::warn(&format!("exportar (audio): {err:?}"));
                 self.finished = true;
                 break;
             }
@@ -141,7 +142,7 @@ impl Mixer {
                     reader.mix(src, clip.speed, &mut block[slice], volume)?;
                 }
             }
-            let pcm_bytes: Vec<u8> = block.iter().flat_map(|v| (v.clamp(i16::MIN as f32, i16::MAX as f32) as i16).to_le_bytes()).collect();
+            let pcm_bytes: Vec<u8> = block.iter().flat_map(|&v| crate::mf::soft_limit(v).to_le_bytes()).collect();
             sink.WriteSample(stream, &pcm_sample(&pcm_bytes, time_of(start + frame - first))?)?;
             frame += count;
         }

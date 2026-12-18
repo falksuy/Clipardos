@@ -1,6 +1,9 @@
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering as AtomOrd};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use eframe::egui;
 use windows::core::{w, PCWSTR};
@@ -9,10 +12,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KBDLLHOOKSTRUCT,
-    PostMessageW, PostThreadMessageW, RegisterClassW, SetWindowsHookExW, TranslateMessage,
-    UnhookWindowsHookEx, MSG, WINDOW_EX_STYLE, WINDOW_STYLE, WH_KEYBOARD_LL, WM_APP, WM_HOTKEY,
-    WM_KEYDOWN, WM_QUIT, WM_SYSKEYDOWN, WNDCLASSW, HWND_MESSAGE,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow, GetMessageW,
+    GetWindowThreadProcessId, KBDLLHOOKSTRUCT, PeekMessageW, PostMessageW, PostThreadMessageW,
+    RegisterClassW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HWND_MESSAGE, MSG,
+    PM_NOREMOVE, WH_KEYBOARD_LL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_HOTKEY, WM_KEYDOWN,
+    WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WNDCLASSW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
@@ -69,14 +73,14 @@ pub enum GlobalCommand {
 }
 
 pub struct HotkeyManager {
-    tx: Sender<String>,
+    tx: Sender<(String, Option<Sender<()>>)>,
     thread_id: u32,
     handle: Option<thread::JoinHandle<()>>,
 }
 
 impl HotkeyManager {
     pub fn start(cfg: &Config, commands: Sender<GlobalCommand>, save_sink: SaveSink, ctx: Option<egui::Context>) -> Self {
-        let (tx, rx) = mpsc::channel::<String>();
+        let (tx, rx) = mpsc::channel::<(String, Option<Sender<()>>)>();
         let initial = combos(cfg);
         let (ready_tx, ready_rx) = mpsc::channel::<u32>();
         let handle = thread::spawn(move || run(initial, rx, commands, save_sink, ctx, ready_tx));
@@ -85,13 +89,15 @@ impl HotkeyManager {
     }
 
     pub fn update(&self, cfg: &Config) {
-        let _ = self.tx.send(combos(cfg));
+        let _ = self.tx.send((combos(cfg), None));
         unsafe { let _ = PostThreadMessageW(self.thread_id, WM_APP + 1, WPARAM(0), LPARAM(0)); }
     }
 
-    pub fn clear(&self) {
-        let _ = self.tx.send(String::new());
+    pub fn clear_sync(&self) {
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let _ = self.tx.send((String::new(), Some(done_tx)));
         unsafe { let _ = PostThreadMessageW(self.thread_id, WM_APP + 1, WPARAM(0), LPARAM(0)); }
+        let _ = done_rx.recv_timeout(Duration::from_millis(250));
     }
 }
 
@@ -109,7 +115,14 @@ fn combos(cfg: &Config) -> String {
     )
 }
 
-fn run(initial: String, rx: mpsc::Receiver<String>, commands: Sender<GlobalCommand>, save_sink: SaveSink, ctx: Option<egui::Context>, ready: mpsc::Sender<u32>) {
+fn run(
+    initial: String,
+    rx: mpsc::Receiver<(String, Option<Sender<()>>)>,
+    commands: Sender<GlobalCommand>,
+    save_sink: SaveSink,
+    ctx: Option<egui::Context>,
+    ready: mpsc::Sender<u32>,
+) {
     unsafe {
         let module = windows::Win32::System::LibraryLoader::GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
         let instance = HINSTANCE::from(module);
@@ -141,7 +154,20 @@ fn run(initial: String, rx: mpsc::Receiver<String>, commands: Sender<GlobalComma
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             if msg.message == WM_APP + 1 {
-                if let Ok(next) = rx.try_recv() { register(hwnd, &next); }
+                let mut acks = Vec::new();
+                let mut latest = None;
+                while let Ok((next, ack)) = rx.try_recv() {
+                    latest = Some(next);
+                    if let Some(done) = ack {
+                        acks.push(done);
+                    }
+                }
+                if let Some(next) = latest {
+                    register(hwnd, &next);
+                }
+                for done in acks {
+                    let _ = done.send(());
+                }
                 continue;
             }
             if msg.message == WM_HOTKEY {
@@ -187,7 +213,10 @@ fn run(initial: String, rx: mpsc::Receiver<String>, commands: Sender<GlobalComma
 unsafe fn register(_hwnd: HWND, text: &str) {
     for id in 1..=6 { let _ = UnregisterHotKey(None, id); }
 
-    if text.trim().is_empty() { return; }
+    if text.trim().is_empty() {
+        if let Ok(mut actual) = ATAJOS.lock() { actual.clear(); }
+        return;
+    }
     let mut status: Vec<(usize, String, bool)> = Vec::new();
     let mut lista: Vec<(u32, u32)> = Vec::new();
     for (index, raw) in text.lines().enumerate() {
@@ -255,6 +284,9 @@ fn vk_of(key: &str) -> Option<u32> {
     if let Some(number) = key.strip_prefix('f').and_then(|n| n.parse::<u32>().ok()) {
         if (1..=24).contains(&number) { return Some(0x70 + number - 1); }
     }
+    if let Some(number) = key.strip_prefix("numpad").and_then(|n| n.parse::<u32>().ok()) {
+        if number <= 9 { return Some(0x60 + number); }
+    }
     if key.len() == 1 {
         let c = key.chars().next()?.to_ascii_uppercase();
         if c.is_ascii_alphabetic() || c.is_ascii_digit() { return Some(c as u32); }
@@ -273,14 +305,360 @@ fn vk_of(key: &str) -> Option<u32> {
         "tab" => 0x09,
         "enter" | "return" => 0x0D,
         "backspace" => 0x08,
+        "capslock" => 0x14,
+        "numlock" => 0x90,
+        "scrolllock" => 0x91,
+        "apps" | "menu" => 0x5D,
         "left" => 0x25,
         "up" => 0x26,
         "right" => 0x27,
         "down" => 0x28,
+        ";" | "semicolon" => 0xBA,
+        "=" | "equals" | "plus" => 0xBB,
+        "," | "comma" => 0xBC,
+        "-" | "minus" => 0xBD,
+        "." | "period" => 0xBE,
+        "/" | "slash" => 0xBF,
+        "`" | "grave" | "backtick" => 0xC0,
+        "[" | "lbracket" | "openbracket" => 0xDB,
+        "\\" | "backslash" => 0xDC,
+        "]" | "rbracket" | "closebracket" => 0xDD,
+        "'" | "quote" => 0xDE,
+        "*" | "multiply" => 0x6A,
+        "add" => 0x6B,
+        "subtract" => 0x6D,
+        "decimal" => 0x6E,
+        "divide" => 0x6F,
         _ => return None,
     })
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CaptureEvent {
+    Cancel,
+    Invalid,
+    Combo { text: String, mods: u32, vk: u32 },
+}
+
+struct CaptureQueue {
+    events: VecDeque<CaptureEvent>,
+    held: Option<u32>,
+}
+
+struct CaptureShared {
+    queue: Mutex<CaptureQueue>,
+    ctx: egui::Context,
+    pid: u32,
+    thread_id: AtomicU32,
+    stop: AtomicBool,
+    ready: AtomicU8,
+}
+
+static NEXT_CAPTURE_ID: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_CAPTURE: Mutex<Option<(u64, Arc<CaptureShared>)>> = Mutex::new(None);
+
+pub struct CaptureHook {
+    id: u64,
+    shared: Arc<CaptureShared>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl CaptureHook {
+    pub fn start(ctx: egui::Context) -> Self {
+        let id = NEXT_CAPTURE_ID.fetch_add(1, AtomOrd::Relaxed);
+        let shared = Arc::new(CaptureShared {
+            queue: Mutex::new(CaptureQueue { events: VecDeque::new(), held: None }),
+            ctx,
+            pid: std::process::id(),
+            thread_id: AtomicU32::new(0),
+            stop: AtomicBool::new(false),
+            ready: AtomicU8::new(0),
+        });
+        if let Ok(mut guard) = ACTIVE_CAPTURE.lock() {
+            *guard = Some((id, shared.clone()));
+        }
+        let inside = shared.clone();
+        let handle = thread::Builder::new()
+            .name("clipardos-key-cap".into())
+            .spawn(move || run_capture(id, inside))
+            .ok();
+        if handle.is_none() {
+            shared.ready.store(2, AtomOrd::Release);
+            if let Ok(mut guard) = ACTIVE_CAPTURE.lock() {
+                if guard.as_ref().is_some_and(|(cur, _)| *cur == id) {
+                    *guard = None;
+                }
+            }
+        }
+        Self { id, shared, handle }
+    }
+
+    pub fn ready(&self) -> u8 {
+        self.shared.ready.load(AtomOrd::Acquire)
+    }
+
+    pub fn pop(&self) -> Option<CaptureEvent> {
+        self.shared.queue.lock().ok()?.events.pop_front()
+    }
+}
+
+impl Drop for CaptureHook {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, AtomOrd::SeqCst);
+        if let Ok(mut guard) = ACTIVE_CAPTURE.lock() {
+            if guard.as_ref().is_some_and(|(cur, _)| *cur == self.id) {
+                *guard = None;
+            }
+        }
+        let tid = self.shared.thread_id.load(AtomOrd::SeqCst);
+        if tid != 0 {
+            unsafe { let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)); }
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+fn run_capture(id: u64, shared: Arc<CaptureShared>) {
+    unsafe {
+        let mut init_msg = MSG::default();
+        let _ = PeekMessageW(&mut init_msg, None, WM_USER, WM_USER, PM_NOREMOVE);
+        let thread_id = windows::Win32::System::Threading::GetCurrentThreadId();
+        shared.thread_id.store(thread_id, AtomOrd::SeqCst);
+        let mut hook = None;
+        if !shared.stop.load(AtomOrd::SeqCst) {
+            let module = windows::Win32::System::LibraryLoader::GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
+            let instance = HINSTANCE::from(module);
+            hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(capture_proc), instance, 0).ok();
+        }
+        shared.ready.store(if hook.is_some() { 1 } else { 2 }, AtomOrd::Release);
+        shared.ctx.request_repaint();
+        if let Some(hook) = hook {
+            if !shared.stop.load(AtomOrd::SeqCst) {
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    if shared.stop.load(AtomOrd::Acquire) {
+                        break;
+                    }
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            let _ = UnhookWindowsHookEx(hook);
+        }
+        if let Ok(mut guard) = ACTIVE_CAPTURE.lock() {
+            if guard.as_ref().is_some_and(|(cur, _)| *cur == id) {
+                *guard = None;
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn capture_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 {
+        let active = ACTIVE_CAPTURE.lock().ok().and_then(|guard| guard.as_ref().map(|(_, s)| s.clone()));
+        if let Some(shared) = active {
+            if shared.stop.load(AtomOrd::Acquire) {
+                return CallNextHookEx(None, code, wparam, lparam);
+            }
+            let info = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+            let vk = info.vkCode;
+            let msg = wparam.0 as u32;
+            if msg == WM_KEYUP || msg == WM_SYSKEYUP {
+                if let Ok(mut q) = shared.queue.lock() {
+                    if q.held == Some(vk) {
+                        q.held = None;
+                    }
+                }
+                return CallNextHookEx(None, code, wparam, lparam);
+            }
+            if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+                if is_modifier_vk(vk) {
+                    return CallNextHookEx(None, code, wparam, lparam);
+                }
+                let fg = GetForegroundWindow();
+                let mut fg_pid = 0u32;
+                if !fg.is_invalid() {
+                    GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+                }
+                if fg_pid != shared.pid {
+                    return CallNextHookEx(None, code, wparam, lparam);
+                }
+                let mut mods = modificadores();
+                if (info.flags.0 & 0x20) != 0 {
+                    mods |= MOD_ALT.0;
+                }
+                if (vk == 0x09 && (mods == MOD_ALT.0 || mods == MOD_WIN.0)) || (vk == 0x73 && mods == MOD_ALT.0) {
+                    return CallNextHookEx(None, code, wparam, lparam);
+                }
+                if let Ok(mut q) = shared.queue.lock() {
+                    if q.held == Some(vk) {
+                        return LRESULT(1);
+                    }
+                    q.held = Some(vk);
+                    let event = if vk == 0x1B && mods == 0 {
+                        Some(CaptureEvent::Cancel)
+                    } else if let Some(text) = combo_from_vk(mods, vk) {
+                        Some(CaptureEvent::Combo { text, mods, vk })
+                    } else if vk_name(vk).is_some() {
+                        Some(CaptureEvent::Invalid)
+                    } else {
+                        None
+                    };
+                    if let Some(event) = event {
+                        q.events.push_back(event);
+                        shared.ctx.request_repaint();
+                        return LRESULT(1);
+                    }
+                }
+            }
+        }
+    }
+    CallNextHookEx(None, code, wparam, lparam)
+}
+
+fn is_modifier_vk(vk: u32) -> bool {
+    matches!(vk, 0x00 | 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5 | 0xE7 | 0xFF)
+}
+
+pub(crate) fn standalone_vk(vk: u32) -> bool {
+    (0x70..=0x87).contains(&vk)
+        || matches!(vk, 0x2C | 0x13 | 0x21..=0x28 | 0x2D | 0x2E | 0x91)
+}
+
+pub(crate) fn vk_name(vk: u32) -> Option<String> {
+    if (0x70..=0x87).contains(&vk) {
+        return Some(format!("F{}", vk - 0x70 + 1));
+    }
+    if (0x60..=0x69).contains(&vk) {
+        return Some(format!("Numpad{}", vk - 0x60));
+    }
+    if (0x41..=0x5A).contains(&vk) || (0x30..=0x39).contains(&vk) {
+        return Some((vk as u8 as char).to_string());
+    }
+    Some(
+        match vk {
+            0x21 => "PageUp",
+            0x22 => "PageDown",
+            0x24 => "Home",
+            0x23 => "End",
+            0x2D => "Insert",
+            0x2E => "Delete",
+            0x2C => "PrintScreen",
+            0x13 => "Pause",
+            0x20 => "Space",
+            0x09 => "Tab",
+            0x0D => "Enter",
+            0x08 => "Backspace",
+            0x14 => "CapsLock",
+            0x90 => "NumLock",
+            0x91 => "ScrollLock",
+            0x5D => "Apps",
+            0x25 => "Left",
+            0x26 => "Up",
+            0x27 => "Right",
+            0x28 => "Down",
+            0x6A => "*",
+            0x6B => "Add",
+            0x6D => "Subtract",
+            0x6E => "Decimal",
+            0x6F => "Divide",
+            0xBA => ";",
+            0xBB => "=",
+            0xBC => ",",
+            0xBD => "-",
+            0xBE => ".",
+            0xBF => "/",
+            0xC0 => "`",
+            0xDB => "[",
+            0xDC => "\\",
+            0xDD => "]",
+            0xDE => "'",
+            _ => return None,
+        }
+        .to_string(),
+    )
+}
+
+pub(crate) fn combo_from_vk(mods: u32, vk: u32) -> Option<String> {
+    let name = vk_name(vk)?;
+    if mods == 0 && !standalone_vk(vk) {
+        return None;
+    }
+    let mut text = String::new();
+    if (mods & MOD_CONTROL.0) != 0 {
+        text.push_str("Ctrl+");
+    }
+    if (mods & MOD_SHIFT.0) != 0 {
+        text.push_str("Shift+");
+    }
+    if (mods & MOD_ALT.0) != 0 {
+        text.push_str("Alt+");
+    }
+    if (mods & MOD_WIN.0) != 0 {
+        text.push_str("Win+");
+    }
+    Some(text + &name)
+}
+
+pub(crate) fn probe(mods: u32, vk: u32) -> bool {
+    unsafe {
+        if RegisterHotKey(None, 0x434B, HOT_KEY_MODIFIERS(mods | MOD_NOREPEAT.0), vk).is_ok() {
+            let _ = UnregisterHotKey(None, 0x434B);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrips_vk_names_including_special_and_win_keys() {
+        for (mods, vk, expected) in [
+            (0, 0x76, "F7"),
+            (0, 0x2C, "PrintScreen"),
+            (0, 0x13, "Pause"),
+            (MOD_CONTROL.0 | MOD_SHIFT.0, b'S' as u32, "Ctrl+Shift+S"),
+            (MOD_CONTROL.0, 0x61, "Ctrl+Numpad1"),
+            (MOD_WIN.0, b'G' as u32, "Win+G"),
+            (MOD_ALT.0, 0x2E, "Alt+Delete"),
+        ] {
+            let text = combo_from_vk(mods, vk).unwrap();
+            assert_eq!(text, expected);
+            assert_eq!(parse(&text), Some((mods, vk)));
+        }
+        assert_eq!(combo_from_vk(0, b'S' as u32), None);
+        assert_eq!(combo_from_vk(0, 0x20), None);
+    }
+
+    #[test]
+    fn probe_detects_already_registered_hotkey() {
+        let mods = MOD_CONTROL.0 | MOD_SHIFT.0 | MOD_ALT.0;
+        let vk = 0x85u32;
+        let (tx, rx) = mpsc::channel();
+        let (stop_tx, stop_rx) = mpsc::channel();
+        let holder = thread::spawn(move || unsafe {
+            let ok = RegisterHotKey(None, 1, HOT_KEY_MODIFIERS(mods | MOD_NOREPEAT.0), vk).is_ok();
+            let _ = tx.send(ok);
+            let _ = stop_rx.recv();
+            if ok {
+                let _ = UnregisterHotKey(None, 1);
+            }
+        });
+        let registered = rx.recv().unwrap();
+        assert!(registered);
+        assert!(!probe(mods, vk));
+        let _ = stop_tx.send(());
+        let _ = holder.join();
+        assert!(probe(mods, vk));
+    }
 }

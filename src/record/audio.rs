@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
@@ -7,7 +8,8 @@ use windows::core::{implement, Interface, GUID, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
-use windows::Win32::System::Threading::CreateEventW;
+use windows::Win32::System::Threading::{CreateEventW, SetEvent};
+use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 
 use crate::log;
 use crate::mf::{frames_at, RATE};
@@ -27,9 +29,93 @@ pub struct Audio {
     event: HANDLE,
     pub source: Source,
     downmix: Vec<(f32, f32)>,
-    stereo: Vec<i16>,
 
     peak: u8,
+}
+
+#[implement(IMMNotificationClient)]
+struct EndpointCallback {
+    render_gen: Arc<AtomicU64>,
+    capture_gen: Arc<AtomicU64>,
+    wake: isize,
+}
+
+impl IMMNotificationClient_Impl for EndpointCallback_Impl {
+    fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn OnDeviceAdded(&self, _: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn OnDeviceRemoved(&self, _: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _: &PCWSTR) -> windows::core::Result<()> {
+        if role != eConsole {
+            return Ok(());
+        }
+        let changed = match flow {
+            f if f == eRender => {
+                self.render_gen.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            f if f == eCapture => {
+                self.capture_gen.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            _ => false,
+        };
+        if changed && self.wake != 0 {
+            unsafe { let _ = SetEvent(HANDLE(self.wake as *mut _)); }
+        }
+        Ok(())
+    }
+
+    fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &PROPERTYKEY) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+pub struct EndpointWatcher {
+    enumerator: IMMDeviceEnumerator,
+    client: IMMNotificationClient,
+    render_gen: Arc<AtomicU64>,
+    capture_gen: Arc<AtomicU64>,
+}
+
+impl EndpointWatcher {
+    pub fn new(wake: HANDLE) -> Option<Self> {
+        let render_gen = Arc::new(AtomicU64::new(0));
+        let capture_gen = Arc::new(AtomicU64::new(0));
+        let client: IMMNotificationClient = EndpointCallback {
+            render_gen: render_gen.clone(),
+            capture_gen: capture_gen.clone(),
+            wake: if wake.is_invalid() { 0 } else { wake.0 as isize },
+        }
+        .into();
+        unsafe {
+            let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+            enumerator.RegisterEndpointNotificationCallback(&client).ok()?;
+            Some(Self { enumerator, client, render_gen, capture_gen })
+        }
+    }
+
+    pub fn render_gen(&self) -> u64 {
+        self.render_gen.load(Ordering::Relaxed)
+    }
+
+    pub fn capture_gen(&self) -> u64 {
+        self.capture_gen.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for EndpointWatcher {
+    fn drop(&mut self) {
+        unsafe { let _ = self.enumerator.UnregisterEndpointNotificationCallback(&self.client); }
+    }
 }
 
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
@@ -127,13 +213,20 @@ impl Audio {
                 event,
                 source,
                 downmix: downmix(channels, mask),
-                stereo: Vec::new(),
                 peak: 0,
             })
         }
     }
 
-    pub fn poll(&mut self, buffer: &mut AudioBuf, t0: i64) -> Result<()> {
+    pub fn poll_batch(
+        &mut self,
+        t0: i64,
+        fallback_end: &mut i64,
+        batches: &mut Vec<(i64, usize, usize)>,
+        pcm: &mut Vec<i16>,
+    ) -> Result<()> {
+        batches.clear();
+        pcm.clear();
         unsafe {
             loop {
                 if self.capture.GetNextPacketSize()? == 0 { break; }
@@ -142,13 +235,15 @@ impl Audio {
                 let mut flags = 0u32;
                 let mut qpc = 0u64;
                 self.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc))?;
-                let pos = if qpc != 0 { frames_at(qpc as i64 - t0) } else { buffer.end() };
+                let timestamp_ok = qpc != 0 && (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 == 0);
+                let pos = if timestamp_ok { frames_at(qpc as i64 - t0) } else { *fallback_end };
+                *fallback_end = pos + frames as i64;
                 if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
-                    buffer.push_at(pos, None, frames as usize);
+                    batches.push((pos, usize::MAX, frames as usize));
                 } else {
                     let channels = self.downmix.len();
                     let samples = std::slice::from_raw_parts(data as *const f32, frames as usize * channels);
-                    self.stereo.clear();
+                    let offset = pcm.len();
                     for frame in samples.chunks_exact(channels) {
                         let (mut left, mut right) = (0.0f32, 0.0f32);
                         for (sample, (gl, gr)) in frame.iter().zip(&self.downmix) {
@@ -159,15 +254,19 @@ impl Audio {
                         let r = (right.clamp(-1.0, 1.0) * 32767.0) as i16;
                         let peak = l.unsigned_abs().max(r.unsigned_abs());
                         if peak > self.peak as u16 * 327 { self.peak = (peak / 327).min(100) as u8; }
-                        self.stereo.push(l);
-                        self.stereo.push(r);
+                        pcm.push(l);
+                        pcm.push(r);
                     }
-                    buffer.push_at(pos, Some(&self.stereo), frames as usize);
+                    batches.push((pos, offset, frames as usize));
                 }
                 self.capture.ReleaseBuffer(frames)?;
             }
         }
         Ok(())
+    }
+
+    pub fn event_handle(&self) -> HANDLE {
+        self.event
     }
 
     pub fn peak(&mut self) -> u8 {
@@ -261,11 +360,6 @@ unsafe fn render_device(id: &str) -> Result<IMMDevice> {
     }
 }
 
-unsafe fn default_mic() -> Result<IMMDevice> {
-    let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-    Ok(enumerator.GetDefaultAudioEndpoint(eCapture, eConsole)?)
-}
-
 unsafe fn device_id(device: &IMMDevice) -> String {
     match device.GetId() {
         Ok(ptr) => {
@@ -316,15 +410,6 @@ fn init_com() -> bool {
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() }
 }
 
-pub fn current_default_mic_id() -> String {
-    let com = init_com();
-    let id = unsafe { default_mic().map(|d| device_id(&d)).unwrap_or_default() };
-    if com {
-        unsafe { windows::Win32::System::Com::CoUninitialize(); }
-    }
-    id
-}
-
 #[derive(Clone, Default)]
 pub struct AudioBuf {
     pub start: i64,
@@ -340,15 +425,22 @@ impl AudioBuf {
         if self.data.is_empty() { self.start = pos; }
         let end = self.end();
         let mut skip = 0usize;
-        if pos > end + RATE / 100 {
+        if pos - end > RATE * 300 {
+            self.data.clear();
+            self.start = pos;
+        } else if pos > end + RATE / 40 {
             let gap = (pos - end) as usize;
             self.data.extend(std::iter::repeat_n(0, gap * 2));
-        } else if pos < end - RATE / 50 {
+        } else if pos < end - RATE / 40 {
             skip = ((end - pos) as usize).min(frames);
         }
         match samples {
-            Some(data) => self.data.extend(data[skip * 2..].iter().copied()),
-            None => self.data.extend(std::iter::repeat_n(0, (frames - skip) * 2)),
+            Some(data) => {
+                if let Some(rest) = data.get(skip * 2..) {
+                    self.data.extend(rest.iter().copied());
+                }
+            }
+            None => self.data.extend(std::iter::repeat_n(0, frames.saturating_sub(skip) * 2)),
         }
     }
 
@@ -379,4 +471,39 @@ impl AudioBuf {
 
 pub fn log_missing(name: &str, error: &anyhow::Error) {
     log::warn(&format!("audio {name}: {error}"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jitter_within_tolerance_inserts_no_silence() {
+        let mut buf = AudioBuf::default();
+        let pkt = vec![1000i16; 480 * 2];
+        buf.push_at(0, Some(&pkt), 480);
+        buf.push_at(480 + 720, Some(&pkt), 480);
+        assert_eq!(buf.data.len(), 960 * 2);
+        assert!(buf.data.iter().all(|&s| s == 1000));
+    }
+
+    #[test]
+    fn genuine_pause_pads_silence_to_keep_sync() {
+        let mut buf = AudioBuf::default();
+        let pkt = vec![500i16; 480 * 2];
+        buf.push_at(0, Some(&pkt), 480);
+        buf.push_at(480 + 2400, Some(&pkt), 480);
+        assert_eq!(buf.end(), 480 + 2400 + 480);
+        assert_eq!(buf.data[480 * 2], 0);
+        assert_eq!(buf.data[(480 + 2400) * 2], 500);
+    }
+
+    #[test]
+    fn overlap_past_tolerance_skips_duplicate_frames() {
+        let mut buf = AudioBuf::default();
+        let pkt: Vec<i16> = (0..480).flat_map(|i| [i as i16, i as i16]).collect();
+        buf.push_at(0, Some(&pkt), 480);
+        buf.push_at(-1000, Some(&pkt), 480);
+        assert_eq!(buf.data.len(), 480 * 2);
+    }
 }

@@ -83,7 +83,11 @@ impl Encoder {
             let api = mft.cast::<ICodecAPI>().ok();
             if let Some(api) = &api {
                 let target = bitrate;
-                let max = bitrate;
+                let max = if config.rate_control == RateControl::Cbr {
+                    bitrate
+                } else {
+                    bitrate.saturating_mul(2).min(300_000_000)
+                };
                 let mode = if config.rate_control == RateControl::Cbr {
                     eAVEncCommonRateControlMode_CBR
                 } else {
@@ -436,38 +440,78 @@ fn is_annex_b(data: &[u8]) -> bool {
     data.starts_with(&[0, 0, 1]) || data.starts_with(&[0, 0, 0, 1])
 }
 
-fn nals(data: &[u8]) -> Vec<&[u8]> {
-    let mut starts = Vec::new();
+fn for_each_nal(data: &[u8], mut f: impl FnMut(&[u8]) -> bool) {
     let mut index = 0;
+    let mut current: Option<usize> = None;
     while index + 3 <= data.len() {
         if data[index] == 0 && data[index + 1] == 0 && data[index + 2] == 1 {
-            starts.push(index + 3);
+            if let Some(start) = current {
+                let mut end = index;
+                while end > start && data[end - 1] == 0 {
+                    end -= 1;
+                }
+                if end > start && !f(&data[start..end]) {
+                    return;
+                }
+            }
+            current = Some(index + 3);
             index += 3;
         } else {
             index += 1;
         }
     }
-    let mut result = Vec::new();
-    for (i, &start) in starts.iter().enumerate() {
-        let mut end = if i + 1 < starts.len() { starts[i + 1] - 3 } else { data.len() };
-        while end > start && data[end - 1] == 0 { end -= 1; }
-        if end > start { result.push(&data[start..end]); }
+    if let Some(start) = current {
+        let mut end = data.len();
+        while end > start && data[end - 1] == 0 {
+            end -= 1;
+        }
+        if end > start {
+            let _ = f(&data[start..end]);
+        }
     }
-    result
 }
 
 fn has_idr(data: &[u8]) -> bool {
-    nals(data).iter().any(|n| !n.is_empty() && n[0] & 0x1f == 5)
+    let mut found = false;
+    for_each_nal(data, |n| {
+        if !n.is_empty() && n[0] & 0x1f == 5 {
+            found = true;
+            false
+        } else {
+            true
+        }
+    });
+    found
 }
 
 fn parameter_sets(data: &[u8]) -> Option<Vec<u8>> {
     let mut result = Vec::new();
-    for nal in nals(data) {
-        if nal.is_empty() { continue; }
-        if matches!(nal[0] & 0x1f, 7 | 8) {
+    for_each_nal(data, |nal| {
+        if !nal.is_empty() && matches!(nal[0] & 0x1f, 7 | 8) {
             result.extend_from_slice(&[0, 0, 0, 1]);
             result.extend_from_slice(nal);
         }
-    }
+        true
+    });
     Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_idr_and_extracts_sps_pps_without_allocation_mismatch() {
+        let stream = [
+            0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1f,
+            0, 0, 0, 1, 0x68, 0xce, 0x38, 0x80,
+            0, 0, 1, 0x65, 0x88, 0x84,
+        ];
+        assert!(has_idr(&stream));
+        assert!(!has_idr(&[0, 0, 0, 1, 0x41, 0x9a]));
+        assert_eq!(
+            parameter_sets(&stream).unwrap(),
+            vec![0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1f, 0, 0, 0, 1, 0x68, 0xce, 0x38, 0x80]
+        );
+    }
 }

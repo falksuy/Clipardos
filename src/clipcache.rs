@@ -176,5 +176,7 @@ pub fn save(video: &Path, wave: &Wave, keyframes: &[i64]) {
     if let Some(parent) = file.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = std::fs::write(file, serde_json::to_string(&stored).unwrap_or_default());
+    if let Ok(json) = serde_json::to_vec(&stored) {
+        let _ = crate::config::write_atomic_bytes(&file, &json);
+    }
 }

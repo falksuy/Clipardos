@@ -19,6 +19,18 @@ pub const WAVE_FORMAT: WAVEFORMATEX = WAVEFORMATEX {
 pub const fn frames_at(t: i64) -> i64 { t * RATE / 10_000_000 }
 pub const fn time_of(frames: i64) -> i64 { frames * 10_000_000 / RATE }
 
+pub fn soft_limit(sample: f32) -> i16 {
+    const MAX: f32 = i16::MAX as f32;
+    const KNEE: f32 = MAX * 0.95;
+    let level = sample.abs();
+    if level <= KNEE {
+        return sample.round().clamp(i16::MIN as f32, MAX) as i16;
+    }
+    let over = ((level - KNEE) / (MAX - KNEE)).max(0.0);
+    let limited = KNEE + (MAX - KNEE) * (1.0 - (-over * 4.0).exp());
+    (limited.min(MAX) * sample.signum()) as i16
+}
+
 pub struct Mf {
     com: bool,
 }

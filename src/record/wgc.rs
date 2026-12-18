@@ -1,5 +1,9 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
 use anyhow::{anyhow, Result};
-use windows::core::{factory, Interface};
+use windows::core::{factory, IInspectable, Interface};
+use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
 use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -29,6 +33,8 @@ pub struct Wgc {
     hdr: bool,
 
     monitor: bool,
+    closed: Arc<AtomicBool>,
+    closed_token: Option<EventRegistrationToken>,
     pub view_changed: bool,
     pub size: (u32, u32),
     pub frame: Option<Frame>,
@@ -59,6 +65,13 @@ impl Wgc {
             let _ = session.SetIsBorderRequired(false);
             session.StartCapture()?;
             let owned = make_texture(&capture.device, width, height)?;
+            let closed = Arc::new(AtomicBool::new(false));
+            let closed_flag = closed.clone();
+            let handler = TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(move |_, _| {
+                closed_flag.store(true, Ordering::Relaxed);
+                Ok(())
+            });
+            let closed_token = item.Closed(&handler).ok();
             Ok(Self {
                 item,
                 device,
@@ -71,11 +84,17 @@ impl Wgc {
                 white_nits: capture.white_nits(),
                 hdr,
                 monitor: window.is_none(),
+                closed,
+                closed_token,
                 view_changed: false,
                 size: (width, height),
                 frame: None,
             })
         }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
     }
 
     pub fn poll(&mut self) -> Result<bool> {
@@ -156,6 +175,16 @@ impl Wgc {
         unsafe { self.context.GetDevice().map_err(Into::into) }
     }
 
+}
+
+impl Drop for Wgc {
+    fn drop(&mut self) {
+        if let Some(token) = self.closed_token.take() {
+            let _ = self.item.RemoveClosed(token);
+        }
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+    }
 }
 
 unsafe fn make_texture(device: &ID3D11Device, width: u32, height: u32) -> Result<ID3D11Texture2D> {

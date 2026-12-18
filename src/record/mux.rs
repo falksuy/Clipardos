@@ -7,11 +7,13 @@ use anyhow::Result;
 use windows::core::HSTRING;
 use windows::Win32::Media::MediaFoundation::*;
 
+use super::buffer::TempSegment;
 use super::encoder::Packet;
 use crate::mf::{self, time_of, Mf, FRAME_BYTES};
 
-#[derive(Clone, Copy)]
-pub struct Entry {
+#[derive(Clone)]
+pub struct DiskEntry {
+    pub segment: Arc<TempSegment>,
     pub offset: u64,
     pub len: u32,
     pub pts: i64,
@@ -20,7 +22,10 @@ pub struct Entry {
 
 pub enum Source {
     Mem(Vec<Packet>),
-    Disk { file: File, entries: Vec<Entry> },
+    Disk {
+        entries: Vec<DiskEntry>,
+        open: Option<(File, Arc<TempSegment>)>,
+    },
 }
 
 impl Source {
@@ -53,11 +58,17 @@ impl Source {
         }
     }
 
-    fn packet(&mut self, index: usize) -> Result<Packet> {
+    pub fn packet(&mut self, index: usize) -> Result<Packet> {
         match self {
             Self::Mem(packets) => Ok(packets[index].clone()),
-            Self::Disk { file, entries } => {
-                let entry = entries[index];
+            Self::Disk { entries, open } => {
+                let entry = &entries[index];
+                let need_open = open.as_ref().is_none_or(|(_, seg)| !Arc::ptr_eq(seg, &entry.segment));
+                if need_open {
+                    let f = File::open(&entry.segment.path)?;
+                    *open = Some((f, entry.segment.clone()));
+                }
+                let (file, _) = open.as_mut().unwrap();
                 let mut data = vec![0u8; entry.len as usize];
                 file.seek(SeekFrom::Start(entry.offset))?;
                 file.read_exact(&mut data)?;
@@ -69,6 +80,7 @@ impl Source {
 
 pub struct Job {
     pub path: PathBuf,
+    pub staging: PathBuf,
     pub video_type: Vec<u8>,
     pub packets: Source,
     pub base: i64,
@@ -82,16 +94,24 @@ pub fn write(mut job: Job) -> Result<PathBuf> {
     let kf = job.packets.keyframes(job.base);
     let wave = job.audio.as_deref().map(crate::clipcache::wave_from_pcm).unwrap_or_default();
     let result = write_mp4(&mut job);
-    if result.is_err() {
-        let _ = std::fs::remove_file(&job.path);
-    } else {
-        crate::clipcache::save(&job.path, &wave, &kf);
+    match result {
+        Err(err) => {
+            let _ = std::fs::remove_file(&job.staging);
+            Err(err)
+        }
+        Ok(()) => {
+            if let Err(err) = std::fs::rename(&job.staging, &job.path) {
+                let _ = std::fs::remove_file(&job.staging);
+                return Err(err.into());
+            }
+            crate::clipcache::save(&job.path, &wave, &kf);
+            Ok(job.path)
+        }
     }
-    result.map(|_| job.path)
 }
 
 fn write_mp4(job: &mut Job) -> Result<()> {
-    if let Some(parent) = job.path.parent() { std::fs::create_dir_all(parent)?; }
+    if let Some(parent) = job.staging.parent() { std::fs::create_dir_all(parent)?; }
     unsafe {
         let video_type = MFCreateMediaType()?;
         MFInitAttributesFromBlob(&video_type, &job.video_type)?;
@@ -100,7 +120,7 @@ fn write_mp4(job: &mut Job) -> Result<()> {
         let attributes = attributes.unwrap();
         attributes.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
         attributes.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
-        let path = HSTRING::from(job.path.as_os_str());
+        let path = HSTRING::from(job.staging.as_os_str());
         let writer = MFCreateSinkWriterFromURL(&path, None, &attributes)?;
         let video_stream = writer.AddStream(&video_type)?;
         writer.SetInputMediaType(video_stream, &video_type, None)?;

@@ -1,5 +1,4 @@
 use std::mem::ManuallyDrop;
-use std::time::Duration;
 
 use anyhow::Result;
 use windows::core::Interface;
@@ -8,6 +7,7 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::capture::Frame;
+use super::clock::Timer;
 
 #[allow(dead_code)]
 pub struct Converter {
@@ -21,7 +21,9 @@ pub struct Converter {
 
     pool: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView, ID3D11Query)>,
     next: usize,
+    last: Option<usize>,
     black: ID3D11Texture2D,
+    timer: Timer,
 }
 
 impl Converter {
@@ -86,6 +88,7 @@ impl Converter {
                 context.End(&query);
                 pool.push((texture, view.unwrap(), query));
             }
+            context.Flush();
             if let Ok(v1) = vctx.cast::<ID3D11VideoContext1>() {
                 v1.VideoProcessorSetStreamColorSpace1(&processor, 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
                 v1.VideoProcessorSetOutputColorSpace1(&processor, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
@@ -147,7 +150,9 @@ impl Converter {
                 input: input.unwrap(),
                 pool,
                 next: 0,
+                last: None,
                 black: black.unwrap(),
+                timer: Timer::new(),
             })
         }
     }
@@ -160,12 +165,17 @@ impl Converter {
         self.black.clone()
     }
 
-    pub fn convert(&mut self) -> Result<ID3D11Texture2D> {
+    pub fn convert(&mut self, refresh: bool) -> Result<ID3D11Texture2D> {
+        if !refresh {
+            if let Some(prev) = self.last {
+                return Ok(self.pool[prev].0.clone());
+            }
+        }
         let slot = self.next;
         self.next = (slot + 1) % self.pool.len();
         let (texture, view, query) = &self.pool[slot];
 
-        wait(&self.context, query);
+        wait(&self.context, query, &self.timer);
         unsafe {
             let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
@@ -177,15 +187,17 @@ impl Converter {
             result?;
 
             self.context.End(query);
+            self.context.Flush();
         }
+        self.last = Some(slot);
         Ok(texture.clone())
     }
 }
 
-fn wait(context: &ID3D11DeviceContext, query: &ID3D11Query) {
+fn wait(context: &ID3D11DeviceContext, query: &ID3D11Query, timer: &Timer) {
     unsafe {
         let size = std::mem::size_of::<BOOL>() as u32;
-        for _ in 0..200 {
+        for step in 0..200 {
             let mut ready = BOOL(0);
             let ok = context
                 .GetData(query, Some(&mut ready as *mut BOOL as *mut _), size, D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32)
@@ -193,7 +205,10 @@ fn wait(context: &ID3D11DeviceContext, query: &ID3D11Query) {
             if ok && ready.as_bool() {
                 return;
             }
-            std::thread::sleep(Duration::from_micros(250));
+            if step == 0 {
+                context.Flush();
+            }
+            timer.sleep(5_000);
         }
     }
 }

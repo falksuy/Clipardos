@@ -1,6 +1,6 @@
 mod browser;
 mod export;
-mod library;
+pub(crate) mod library;
 mod media;
 mod panels;
 mod playback;

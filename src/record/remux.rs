@@ -14,8 +14,19 @@ pub fn a_mp4(origen: &Path, destino: &Path) -> Result<()> {
     if let Some(parent) = destino.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("no se pudo crear {}", parent.display()))?;
     }
-    unsafe { copiar(origen, destino) }
-        .with_context(|| format!("no se pudo pasar {} a MP4", origen.display()))?;
+    let stem = destino.file_stem().and_then(|s| s.to_str()).unwrap_or("recuperacion");
+    let staging = destino.with_file_name(format!("{stem}.{}.mp4", crate::editor::library::TMP_TAG));
+    let _ = std::fs::remove_file(&staging);
+    let result = unsafe { copiar(origen, &staging) }
+        .with_context(|| format!("no se pudo pasar {} a MP4", origen.display()));
+    if let Err(err) = result {
+        let _ = std::fs::remove_file(&staging);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&staging, destino) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -30,18 +41,23 @@ unsafe fn copiar(origen: &Path, destino: &Path) -> Result<()> {
     attributes.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
     let writer = MFCreateSinkWriterFromURL(&HSTRING::from(destino.as_os_str()), None, &attributes)?;
 
-    let mut pistas: Vec<(u32, u32)> = Vec::new();
+    let mut pistas: Vec<(u32, u32, bool)> = Vec::new();
+    let mut video_pos: Option<usize> = None;
     for indice in 0..8u32 {
         let Ok(tipo) = reader.GetNativeMediaType(indice, 0) else { continue };
         let mayor = tipo.GetGUID(&MF_MT_MAJOR_TYPE)?;
         if mayor != MFMediaType_Video && mayor != MFMediaType_Audio {
             continue;
         }
+        let is_video = mayor == MFMediaType_Video;
         reader.SetStreamSelection(indice, true)?;
         reader.SetCurrentMediaType(indice, None, &tipo)?;
         let salida = writer.AddStream(&tipo)?;
         writer.SetInputMediaType(salida, &tipo, None)?;
-        pistas.push((indice, salida));
+        if is_video && video_pos.is_none() {
+            video_pos = Some(pistas.len());
+        }
+        pistas.push((indice, salida, is_video));
     }
     if pistas.is_empty() {
         return Err(anyhow!("el archivo no tiene ni video ni audio"));
@@ -50,7 +66,7 @@ unsafe fn copiar(origen: &Path, destino: &Path) -> Result<()> {
 
     let mut copiadas = 0u32;
     let mut pendientes: Vec<Option<(IMFSample, i64)>> = pistas.iter().map(|_| None).collect();
-    let mut hubo_video = false;
+    let mut hubo_video = video_pos.is_none();
     loop {
         let mut actual = 0u32;
         let mut flags = 0u32;
@@ -64,9 +80,9 @@ unsafe fn copiar(origen: &Path, destino: &Path) -> Result<()> {
             break;
         }
         let Some(muestra) = muestra else { continue };
-        let Some(posicion) = pistas.iter().position(|(indice, _)| *indice == actual) else { continue };
+        let Some(posicion) = pistas.iter().position(|(indice, _, _)| *indice == actual) else { continue };
 
-        if posicion == 0 {
+        if pistas[posicion].2 {
             hubo_video = true;
         } else if !hubo_video {
             continue;

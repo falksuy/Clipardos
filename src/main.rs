@@ -9,14 +9,15 @@ mod log;
 mod mf;
 mod record;
 mod ui_kit;
+mod updater;
 
 use std::path::PathBuf;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, FindWindowW, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    BringWindowToTop, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
 };
 
 fn main() {
@@ -25,10 +26,14 @@ fn main() {
         let lugar = info.location().map(|l| format!(" ({}:{})", l.file(), l.line())).unwrap_or_default();
         log::error(&format!("pánico: {info}{lugar}"));
     }));
+    let _ = config::ensure_dirs();
+    if updater::maybe_handle_cli() {
+        return;
+    }
+    updater::cleanup_temp();
     let args: Vec<String> = std::env::args().collect();
     let editor = args.iter().any(|a| a == "--editor");
     let window = args.iter().any(|a| a == "--ventana");
-    let _ = config::ensure_dirs();
     i18n::aplicar(&config::load());
     log::log(&format!(
         "{} (build {})",
@@ -43,7 +48,7 @@ fn main() {
     ));
 
     if editor {
-        let Some(_guard) = acquire(w!("Clipardos.Editor.SingleInstance.v1"), w!("Clipardos Editor")) else { return };
+        let Some(_guard) = acquire(w!("Clipardos.Editor.SingleInstance.v1"), "Clipardos Editor") else { return };
         let file: Option<PathBuf> = args.iter().position(|a| a == "--editor").and_then(|i| args.get(i + 1)).map(PathBuf::from);
         editor::run(file);
         return;
@@ -51,10 +56,10 @@ fn main() {
 
     if window {
 
-        let guard = acquire(w!("Local\\Clipardos.Ventana.v1"), w!("Clipardos")).or_else(|| {
+        let guard = acquire(w!("Local\\Clipardos.Ventana.v1"), "Clipardos").or_else(|| {
             for _ in 0..15 {
                 std::thread::sleep(std::time::Duration::from_millis(100));
-                if let Some(handle) = acquire(w!("Local\\Clipardos.Ventana.v1"), w!("Clipardos")) {
+                if let Some(handle) = acquire(w!("Local\\Clipardos.Ventana.v1"), "Clipardos") {
                     return Some(handle);
                 }
             }
@@ -100,13 +105,12 @@ fn run_window(args: &[String]) {
     }
 }
 
-fn acquire(name: PCWSTR, title: PCWSTR) -> Option<HANDLE> {
-    let handle = unsafe { CreateMutexW(None, true, name).ok() };
-    let handle = handle?;
+fn acquire(name: PCWSTR, title: &str) -> Option<HANDLE> {
+    let handle = unsafe { CreateMutexW(None, true, name).ok() }?;
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        unsafe {
-            if let Ok(window) = FindWindowW(None, title) {
-
+        unsafe { let _ = CloseHandle(handle); }
+        if let Some(window) = ui_kit::window::find_own_window(title) {
+            unsafe {
                 if IsIconic(window).as_bool() {
                     let _ = ShowWindow(window, SW_RESTORE);
                 }

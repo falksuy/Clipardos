@@ -32,6 +32,7 @@ pub struct Capture {
 
     pub view_changed: bool,
     pub latest: Option<Frame>,
+    factory: IDXGIFactory1,
     adapter: IDXGIAdapter1,
     output: IDXGIOutput1,
     duplication: Option<IDXGIOutputDuplication>,
@@ -64,7 +65,7 @@ impl Capture {
                     let Ok(desc) = output.GetDesc() else { continue };
                     if !desc.AttachedToDesktop.as_bool() || !screen::wide(&desc.DeviceName).eq_ignore_ascii_case(&target.name) { continue; }
                     let Ok(output1) = output.cast::<IDXGIOutput1>() else { continue };
-                    match Self::open(adapter.clone(), output1, &target, &screens) {
+                    match Self::open(factory.clone(), adapter.clone(), output1, &target, &screens) {
                         Ok(c) => return Ok(c),
                         Err(e) => last_error = e,
                     }
@@ -74,7 +75,7 @@ impl Capture {
         }
     }
 
-    fn open(adapter: IDXGIAdapter1, output: IDXGIOutput1, target: &Screen, screens: &[Screen]) -> Result<Self> {
+    fn open(factory: IDXGIFactory1, adapter: IDXGIAdapter1, output: IDXGIOutput1, target: &Screen, screens: &[Screen]) -> Result<Self> {
         unsafe {
             let adesc = adapter.GetDesc1()?;
             let mut device = None;
@@ -95,6 +96,9 @@ impl Capture {
             if let Ok(mt) = device.cast::<ID3D11Multithread>() {
                 let _ = mt.SetMultithreadProtected(true);
             }
+            if let Ok(dxgi_dev) = device.cast::<IDXGIDevice>() {
+                let _ = dxgi_dev.SetGPUThreadPriority(1);
+            }
 
             let mut hdr = false;
             let mut white_nits = 200.0f32;
@@ -102,7 +106,7 @@ impl Capture {
                 if let Ok(d1) = o6.GetDesc1() {
                     hdr = d1.ColorSpace.0 >= 12;
                     if hdr {
-                        white_nits = screen::sdr_white_nits(&target.name).unwrap_or(200.0);
+                        white_nits = target.white_nits.or_else(|| screen::sdr_white_nits(&target.name)).unwrap_or(200.0);
                     }
                     log::log(&format!(
                         "pantalla {}: {} · color {:?} · hasta {:.0} nits",
@@ -125,6 +129,7 @@ impl Capture {
                 height,
                 view_changed: false,
                 latest: None,
+                factory,
                 adapter,
                 output,
                 duplication: None,
@@ -183,6 +188,33 @@ impl Capture {
     pub fn hdr(&self) -> bool { self.hdr }
 
     pub fn white_nits(&self) -> f32 { self.white_nits }
+
+    pub fn factory_current(&self) -> bool {
+        unsafe { self.factory.IsCurrent().as_bool() }
+    }
+
+    pub fn probe_hdr(name: &str) -> Option<bool> {
+        unsafe {
+            let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+            let mut index = 0u32;
+            while let Ok(adapter) = factory.EnumAdapters1(index) {
+                index += 1;
+                let mut output_index = 0u32;
+                while let Ok(output) = adapter.EnumOutputs(output_index) {
+                    output_index += 1;
+                    let Ok(desc) = output.GetDesc() else { continue };
+                    if !desc.AttachedToDesktop.as_bool() || !screen::wide(&desc.DeviceName).eq_ignore_ascii_case(name) { continue; }
+                    if let Ok(o6) = output.cast::<IDXGIOutput6>() {
+                        if let Ok(d1) = o6.GetDesc1() {
+                            return Some(d1.ColorSpace.0 >= 12);
+                        }
+                    }
+                    return Some(false);
+                }
+            }
+            None
+        }
+    }
 
     pub fn release(&mut self) {
         self.duplication = None;

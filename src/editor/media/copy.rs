@@ -42,11 +42,18 @@ pub(super) unsafe fn export_copy(edit: &Edit, parts: &[Clip], info: &Probe, out:
     let mut timeline_at = 0i64;
     let mut played = 0i64;
     for part in parts {
-        let end_at = writer.piece(part, timeline_at)?;
+        let (copied_from, end_at) = writer.piece(part, timeline_at)?;
+        let video_span = (end_at - copied_from).max(0);
         if let (Some(mix), Some(stream)) = (&mut mixer, mixed_out) {
-            mix.write(&sink, stream, part.start, part.end(), timeline_at)?;
+            let late = (copied_from - part.src_in).max(0);
+            let early = (part.src_in - copied_from).max(0);
+            let mix_from = part.start + late;
+            let mix_to = (mix_from + (video_span - early).max(0)).min(part.end());
+            if mix_to > mix_from {
+                mix.write(&sink, stream, mix_from, mix_to, timeline_at + early)?;
+            }
         }
-        timeline_at += (end_at - part.src_in).max(0);
+        timeline_at += video_span;
         played += (part.end() - part.start).max(1);
         prog.set(played as f32 / total as f32);
     }
@@ -62,7 +69,7 @@ struct Copier<'a> {
 }
 
 impl Copier<'_> {
-    unsafe fn piece(&mut self, part: &Clip, timeline_at: i64) -> Result<i64> {
+    unsafe fn piece(&mut self, part: &Clip, timeline_at: i64) -> Result<(i64, i64)> {
         let source = copy_reader(&part.path)?;
         let video_in = video_stream(&source);
         if self.audio_out.is_none() {
@@ -126,8 +133,8 @@ impl Copier<'_> {
                 }
             }
         }
-        first.ok_or_else(|| anyhow!("no se encontró video en {}", part.name()))?;
-        Ok(last_at)
+        let start = first.ok_or_else(|| anyhow!("no se encontró video en {}", part.name()))?;
+        Ok((start, last_at.max(start)))
     }
 }
 

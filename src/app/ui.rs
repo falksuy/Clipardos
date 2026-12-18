@@ -1,19 +1,16 @@
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align, Color32, Layout, Margin, RichText, ScrollArea, Stroke};
 
 use super::autostart;
-use super::keys::{GlobalCommand, HotkeyManager, SaveSink};
-use super::tray::Tray;
 use crate::config::{self, CaptureMode, Config, EncoderChoice, RateControl, SoundKind};
 use crate::i18n::{t, tf};
 use crate::log;
 use crate::record::audio;
-use crate::record::recorder::{Event, Recorder};
 use crate::record::screen;
+use crate::updater::{current_version, open_release_url, open_url, UpdateState, Updater};
 
 static FRAMES_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -93,7 +90,6 @@ impl HotkeySlot {
     }
 }
 
-#[allow(dead_code)]
 pub struct ClipardosApp {
     cfg: Config,
     last: Config,
@@ -103,14 +99,6 @@ pub struct ClipardosApp {
     hidden: bool,
     hide_at: Option<std::time::Instant>,
     page: Page,
-    recorder: Option<Recorder>,
-    save_sink: SaveSink,
-    events_rx: Receiver<Event>,
-    events_tx: Sender<Event>,
-    commands_tx: Sender<GlobalCommand>,
-    commands_rx: Receiver<GlobalCommand>,
-    hotkeys: Option<HotkeyManager>,
-    tray: Option<Tray>,
     status: String,
     status_color: Color32,
     game: Option<String>,
@@ -129,7 +117,6 @@ pub struct ClipardosApp {
     levels_shown: [f32; 3],
 
     recording_at: u64,
-    last_tooltip: String,
     changed: bool,
     devices: Vec<(String, String)>,
 
@@ -152,7 +139,9 @@ pub struct ClipardosApp {
     capturing: Option<HotkeySlot>,
     capturing_at: Instant,
 
-    hotkey_note: Option<String>,
+    hotkey_note: Option<(String, bool)>,
+    hotkey_suspend_at: Option<Instant>,
+    capture_hook: Option<crate::app::keys::CaptureHook>,
 
     hotkey_status: Vec<(usize, String, bool)>,
     hotkey_status_at: Option<Instant>,
@@ -160,6 +149,7 @@ pub struct ClipardosApp {
     maximized: bool,
 
     github_icon: Option<(egui::TextureHandle, usize)>,
+    updater: Updater,
     ctx: egui::Context,
 }
 
@@ -167,15 +157,9 @@ impl ClipardosApp {
     pub fn new(cc: &eframe::CreationContext<'_>, page: &str) -> Self {
         theme::setup(&cc.egui_ctx);
         let _ = config::ensure_dirs();
-        let mut cfg = Config::load();
+        let cfg = Config::load();
         log::set_enabled(cfg.logging);
         autostart::set(cfg.start_with_windows);
-        if cfg.mic_device.is_empty() {
-            cfg.mic_device = audio::current_default_mic_id();
-        }
-        let (events_tx, events_rx) = mpsc::channel();
-        let (commands_tx, commands_rx) = mpsc::channel();
-        let save_sink: SaveSink = Arc::new(Mutex::new(None));
 
         let last = cfg.clone();
         let visible = true;
@@ -199,14 +183,6 @@ impl ClipardosApp {
                 "general" => Page::General,
                 _ => Page::Home,
             },
-            recorder: None,
-            save_sink,
-            events_rx,
-            events_tx,
-            commands_tx,
-            commands_rx,
-            hotkeys: None,
-            tray: None,
             status: "Grabando".into(),
             status_color: theme::WARN,
             game: None,
@@ -218,7 +194,6 @@ impl ClipardosApp {
             levels: [0; 3],
             levels_shown: [0.0; 3],
             recording_at: 0,
-            last_tooltip: String::new(),
             changed: false,
             devices: Vec::new(),
             outs: Vec::new(),
@@ -238,13 +213,18 @@ impl ClipardosApp {
             capturing: None,
             capturing_at: Instant::now(),
             hotkey_note: None,
+            hotkey_suspend_at: None,
+            capture_hook: None,
             hotkey_status: Vec::new(),
             hotkey_status_at: None,
             maximized: false,
             github_icon: None,
+            updater: Updater::new(cc.egui_ctx.clone()),
             ctx: cc.egui_ctx.clone(),
         };
         let _ = CONTEXT.set(cc.egui_ctx.clone());
+        let mut app = app;
+        app.updater.check_now();
         log::log(&format!("ventana: app lista a los {} ms", since_start()));
         app
     }
@@ -268,7 +248,7 @@ impl ClipardosApp {
     }
 
     fn grabadora_viva(&mut self) -> bool {
-        if self.recorder.is_some() || crate::app::host::running() {
+        if crate::app::host::running() {
             return true;
         }
         self.toast = Some(("La grabadora no está abierta.".into(), Instant::now()));
@@ -276,39 +256,19 @@ impl ClipardosApp {
     }
 
     fn toggle_recording(&mut self) {
-        match self.recorder.as_ref() {
-            Some(recorder) => recorder.toggle_recording(),
-            None => {
-                if self.grabadora_viva() {
-                    crate::app::mode::post_tray(crate::app::tray::WM_RECORD, 0);
-                }
-            }
+        if self.grabadora_viva() {
+            crate::app::mode::post_tray(crate::app::tray::WM_RECORD, 0);
         }
     }
 
     fn toggle_recording_pause(&mut self) {
-        match self.recorder.as_ref() {
-            Some(recorder) => recorder.toggle_pause_recording(),
-            None => {
-                if self.grabadora_viva() {
-                    crate::app::mode::post_tray(crate::app::tray::WM_PAUSE_RECORD, 0);
-                }
-            }
-        }
-    }
-
-    fn stop_recording(&mut self) {
-        match self.recorder.as_ref() {
-            Some(recorder) => recorder.stop_recording(),
-            None => {
-                if self.grabadora_viva() {
-                    crate::app::mode::post_tray(crate::app::tray::WM_STOP_RECORD, 0);
-                }
-            }
+        if self.grabadora_viva() {
+            crate::app::mode::post_tray(crate::app::tray::WM_PAUSE_RECORD, 0);
         }
     }
 
     fn did_hide(&mut self, ctx: &egui::Context) {
+        self.end_hotkey_capture();
         self.visible = false;
         self.hidden = true;
         self.hide_at = Some(Instant::now());
@@ -350,9 +310,22 @@ impl ClipardosApp {
         self.screens_at = Instant::now() - Duration::from_secs(60);
         self.windows_at = Instant::now() - Duration::from_secs(60);
         self.clips_at = Instant::now() - Duration::from_secs(60);
+        if self.updater.last_check.is_none_or(|t| t.elapsed() > Duration::from_secs(3600)) {
+            self.updater.check_now();
+        }
         crate::ui_kit::window::raise_window(crate::ui_kit::window::TITLE);
         ctx.request_repaint();
         true
+    }
+
+    fn begin_update_restart(&mut self, ctx: &egui::Context) {
+        self.quitting = true;
+        crate::ui_kit::window::CLOSE_TO_TRAY.store(false, std::sync::atomic::Ordering::Relaxed);
+        crate::app::mode::Window::Editor.close();
+        if crate::app::host::running() {
+            crate::app::mode::post_tray(crate::app::tray::WM_EXIT, 0);
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
@@ -369,8 +342,16 @@ impl ClipardosApp {
         self.recording_at = state.recording_at;
         self.problem = state.problem.clone();
 
-        for (shown, level) in self.levels_shown.iter_mut().zip(self.levels) {
+        self.levels_shown.iter_mut().zip(self.levels).for_each(|(shown, level)| {
             *shown = (level as f32).max(*shown * 0.86);
+        });
+
+        if self.updater.poll() {
+            self.begin_update_restart(ctx);
+            return;
+        }
+        if matches!(self.updater.state, UpdateState::Downloading(_) | UpdateState::Installing(_)) {
+            ctx.request_repaint_after(Duration::from_millis(120));
         }
 
         if !HIDDEN.load(std::sync::atomic::Ordering::Relaxed) {
@@ -392,121 +373,6 @@ impl ClipardosApp {
         } else {
             self.status = t("Grabadora detenida").into();
             self.status_color = theme::MUTED;
-        }
-        let mut dirty = false;
-        while let Ok(event) = self.events_rx.try_recv() {
-            match event {
-                Event::Started(encoder) => {
-                    let short = if encoder.contains("NVIDIA") {
-                        "NVENC"
-                    } else if encoder.contains("AMD") {
-                        "AMF"
-                    } else if encoder.contains("Intel") {
-                        "Quick Sync"
-                    } else {
-                        "H.264"
-                    };
-                    self.status = tf("Grabando - {}", &[short]);
-                    self.status_color = theme::GOOD;
-                    dirty = true;
-                }
-                Event::Recording(on) => {
-                    self.recording = on;
-                    self.recording_paused = false;
-                    self.problem.clear();
-                    self.status = if on { t("Grabando a archivo").into() } else { t("Grabación terminada").into() };
-                    self.status_color = if on { theme::GOOD } else { theme::MUTED };
-                    self.clips_at = Instant::now() - Duration::from_secs(60);
-                    dirty = true;
-                }
-                Event::RecordingPaused(paused) => {
-                    self.recording_paused = paused;
-                    self.status = if paused { t("Grabación en pausa").into() } else { t("Grabando a archivo").into() };
-                    self.status_color = if paused { theme::WARN } else { theme::GOOD };
-                    dirty = true;
-                }
-                Event::Recorded(path) => {
-                    self.recording = false;
-                    self.recording_paused = false;
-                    self.status = t("Grabación terminada").into();
-                    self.toast = Some((tf("Grabación guardada en {}", &[&path.display().to_string()]), Instant::now()));
-                    if self.cfg.open_folder_after_save {
-                        open_folder(&path);
-                    }
-                    self.clips_at = Instant::now() - Duration::from_secs(60);
-                    dirty = true;
-                }
-                Event::RecordFailed(message) => {
-                    self.recording = false;
-                    self.recording_paused = false;
-                    self.status = t("Grabación terminada").into();
-                    self.problem = tf("No se pudo grabar: {}", &[&message]);
-                    dirty = true;
-                }
-                Event::Problem(message) => {
-                    self.problem = message.unwrap_or_default();
-                    dirty = true;
-                }
-                Event::Levels(levels) => self.levels = levels,
-                Event::Saved(path) => {
-                    self.status = t("Clip guardado").into();
-                    self.status_color = theme::GOOD;
-                    self.toast = Some((tf("Guardado en {}", &[&path.display().to_string()]), Instant::now()));
-                    if let Some(tray) = &self.tray {
-                        tray.notify("Clip guardado", &path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
-                    }
-                    if self.cfg.open_folder_after_save {
-                        open_folder(&path);
-                    }
-                    self.clips_at = Instant::now() - Duration::from_secs(60);
-                    dirty = true;
-                }
-                Event::SaveFailed(message) => {
-                    log::warn(&format!("no se pudo guardar: {message}"));
-                    self.status = t("No se pudo guardar el clip").into();
-                    self.status_color = theme::DANGER;
-                    self.toast = Some(("No se pudo guardar el clip.".into(), Instant::now()));
-                    dirty = true;
-                }
-                Event::Error(message) => {
-                    log::warn(&format!("grabadora: {message}"));
-                    self.status = t("Reintentando…").into();
-                    self.status_color = theme::WARN;
-                    self.toast = Some(("La grabadora se esta reiniciando.".into(), Instant::now()));
-                    dirty = true;
-                }
-                Event::Game(game) => {
-                    self.game = game;
-                    dirty = true;
-                }
-            }
-        }
-        while let Ok(command) = self.commands_rx.try_recv() {
-            match command {
-                GlobalCommand::Save => self.save_clip(),
-                GlobalCommand::ToggleRecord => self.toggle_recording(),
-                GlobalCommand::TogglePauseRecord => self.toggle_recording_pause(),
-                GlobalCommand::StopRecord => self.stop_recording(),
-                GlobalCommand::ToggleBuffer => self.toggle_buffer(),
-                GlobalCommand::ToggleMic => {
-                    self.cfg.mic_audio = !self.cfg.mic_audio;
-                    self.changed = true;
-                }
-                GlobalCommand::Reload => {}
-
-                GlobalCommand::SuspendHotkeys(_) => {}
-                GlobalCommand::Quit => {
-                    self.quitting = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            }
-        }
-        if dirty || self.last_tooltip != self.status {
-            self.last_tooltip = self.status.clone();
-            if let Some(tray) = &self.tray {
-                let game = t(self.game.as_deref().unwrap_or("Escritorio"));
-                tray.tooltip(&format!("Clipardos - {}\n{game}", self.status));
-            }
         }
         if self.visible {
             if self.toast.as_ref().is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(5)) {
@@ -576,10 +442,13 @@ impl ClipardosApp {
 
     fn finish_frame(&mut self) {
         if self.changed || self.cfg != self.last {
+            let autostart_changed = self.cfg.start_with_windows != self.last.start_with_windows;
             self.cfg.normalize();
             self.cfg.save();
             crate::app::mode::post_tray(crate::app::tray::WM_RELOAD, 0);
-            autostart::set(self.cfg.start_with_windows);
+            if autostart_changed {
+                autostart::set(self.cfg.start_with_windows);
+            }
             log::set_enabled(self.cfg.logging);
             self.last = self.cfg.clone();
             self.changed = false;
@@ -750,7 +619,7 @@ impl eframe::App for ClipardosApp {
             let host_vivo = crate::app::host::running();
 
             if self.cfg.close_to_tray && host_vivo {
-
+                self.end_hotkey_capture();
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.visible = false;
                 self.hidden = true;
@@ -811,6 +680,7 @@ impl eframe::App for ClipardosApp {
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                     .show(ui, |ui| {
                     theme::centered(ui, 1120.0, |ui| {
+                        self.update_banner(ui);
                         match self.page {
                             Page::Home => self.home(ui),
                             Page::Keys => self.keys_page(ui),
@@ -1259,7 +1129,9 @@ impl ClipardosApp {
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             let text = match (&self.hotkey_note, capturing) {
-                (Some(note), _) => RichText::new(note.clone()).size(12.5).color(theme::WARN),
+                (Some((note, is_error)), _) => {
+                    RichText::new(note.clone()).size(12.5).color(if *is_error { theme::DANGER } else { theme::WARN })
+                }
                 (None, Some(_)) => RichText::new(t("Apretá la combinación nueva. Esc cancela.")).size(12.5).color(theme::TEXT),
                 (None, None) => RichText::new(t(
                     "Tocá una tecla y apretá la combinación: se aplica en el acto, sin reiniciar. Si otro programa ya la está usando, Windows no se la da a Clipardos.",
@@ -1294,8 +1166,8 @@ impl ClipardosApp {
             self.cfg.hotkey_buffer = base.hotkey_buffer;
             self.cfg.hotkey_mic = base.hotkey_mic;
             self.changed = true;
-            self.hotkey_status_at = None;
-            self.hotkey_note = Some("Se pusieron los atajos de fábrica.".into());
+            self.hotkey_status_at = Some(Instant::now() - Duration::from_millis(550));
+            self.hotkey_note = Some((t("Se pusieron los atajos de fábrica.").into(), false));
         }
         ui.add_space(16.0);
         theme::panel(ui, "Cómo se comportan", |ui| {
@@ -1310,22 +1182,68 @@ impl ClipardosApp {
     fn start_hotkey_capture(&mut self, slot: HotkeySlot) {
         self.capturing = Some(slot);
         self.capturing_at = Instant::now();
+        self.hotkey_suspend_at = Some(Instant::now());
         self.hotkey_note = None;
+        self.capture_hook = Some(crate::app::keys::CaptureHook::start(self.ctx.clone()));
         crate::app::mode::post_tray(crate::app::tray::WM_HOTKEY_SUSPEND, 1);
     }
 
     fn end_hotkey_capture(&mut self) {
         self.hotkey_note = None;
+        self.hotkey_suspend_at = None;
+        self.capture_hook = None;
         if self.capturing.take().is_some() {
             crate::app::mode::post_tray(crate::app::tray::WM_HOTKEY_SUSPEND, 0);
+            self.hotkey_status_at = Some(Instant::now() - Duration::from_millis(550));
         }
     }
 
     fn capture_hotkey(&mut self, ctx: &egui::Context) {
         let Some(slot) = self.capturing else { return };
 
-        if self.capturing_at.elapsed() < Duration::from_millis(200) {
+        if self.hotkey_suspend_at.is_some_and(|at| at.elapsed() > Duration::from_secs(8)) {
+            crate::app::mode::post_tray(crate::app::tray::WM_HOTKEY_SUSPEND, 1);
+            self.hotkey_suspend_at = Some(Instant::now());
+        }
+
+        if self.capturing_at.elapsed() < Duration::from_millis(120) {
+            if let Some(hook) = self.capture_hook.as_ref() {
+                while hook.pop().is_some() {}
+            }
             ctx.request_repaint_after(Duration::from_millis(30));
+            return;
+        }
+        let hook_state = self.capture_hook.as_ref().map(|h| h.ready()).unwrap_or(2);
+        if hook_state == 0 {
+            ctx.request_repaint_after(Duration::from_millis(10));
+            return;
+        }
+        if hook_state == 1 {
+            let mut handled = false;
+            while let Some(ev) = self.capture_hook.as_ref().and_then(|h| h.pop()) {
+                handled = true;
+                match ev {
+                    crate::app::keys::CaptureEvent::Cancel => {
+                        self.end_hotkey_capture();
+                        return;
+                    }
+                    crate::app::keys::CaptureEvent::Invalid => {
+                        self.hotkey_note = Some((
+                            t("Esa tecla sola se comería la tecla en todo Windows: usá F1 a F24 o combiná con Ctrl, Alt o Shift.").into(),
+                            false,
+                        ));
+                    }
+                    crate::app::keys::CaptureEvent::Combo { text, mods, vk } => {
+                        self.try_apply_hotkey(slot, &text, mods, vk);
+                        if self.capturing.is_none() {
+                            return;
+                        }
+                    }
+                }
+            }
+            if handled {
+                ctx.request_repaint();
+            }
             return;
         }
         enum Pick {
@@ -1352,14 +1270,46 @@ impl ClipardosApp {
         match pick {
             Some(Pick::Cancel) => self.end_hotkey_capture(),
             Some(Pick::Invalid) => {
-                self.hotkey_note = Some(
-                    "Esa tecla sola se comería la tecla en todo Windows: usá F1 a F24 o combiná con Ctrl, Alt o Shift.".into(),
-                );
+                self.hotkey_note = Some((
+                    t("Esa tecla sola se comería la tecla en todo Windows: usá F1 a F24 o combiná con Ctrl, Alt o Shift.").into(),
+                    false,
+                ));
                 ctx.request_repaint_after(Duration::from_millis(15));
             }
-            Some(Pick::Taken(text)) => self.apply_hotkey(slot, &text),
+            Some(Pick::Taken(text)) => {
+                if let Some((mods, vk)) = crate::app::keys::parse(&text) {
+                    self.try_apply_hotkey(slot, &text, mods, vk);
+                }
+            }
             None => ctx.request_repaint_after(Duration::from_millis(15)),
         }
+    }
+
+    fn try_apply_hotkey(&mut self, slot: HotkeySlot, text: &str, mods: u32, vk: u32) {
+        if crate::app::host::running() && !crate::app::host::hotkeys_suspended() {
+            for _ in 0..24 {
+                std::thread::sleep(Duration::from_millis(5));
+                if crate::app::host::hotkeys_suspended() {
+                    break;
+                }
+            }
+        }
+        let probed = crate::app::keys::probe(mods, vk);
+        let clipardos_holding = !probed
+            && crate::app::host::running()
+            && !crate::app::host::hotkeys_suspended()
+            && HotkeySlot::ALL
+                .iter()
+                .any(|&other| crate::app::keys::parse(self.hotkey(other)) == Some((mods, vk)));
+        if !probed && !clipardos_holding {
+            self.hotkey_note = Some((
+                tf("El atajo {} está ocupado por otra aplicación.", &[&hotkey_pretty(text)]),
+                true,
+            ));
+            self.ctx.request_repaint();
+            return;
+        }
+        self.apply_hotkey(slot, text);
     }
 
     fn apply_hotkey(&mut self, slot: HotkeySlot, text: &str) {
@@ -1367,7 +1317,10 @@ impl ClipardosApp {
         for other in HotkeySlot::ALL {
             if other != slot && self.hotkey(other) == text {
                 *self.hotkey_mut(other) = String::new();
-                note = Some(tf("«{}» quedó sin tecla porque usaba {}.", &[other.label(), &hotkey_pretty(text)]));
+                note = Some((
+                    tf("«{}» quedó sin tecla porque usaba {}.", &[other.label(), &hotkey_pretty(text)]),
+                    false,
+                ));
             }
         }
         *self.hotkey_mut(slot) = text.to_string();
@@ -1625,6 +1578,8 @@ impl ClipardosApp {
             });
         }
         ui.add_space(14.0);
+        self.updates_panel(ui);
+        ui.add_space(14.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new(t("Clipardos · grabá, recortá y exportá en un solo lugar")).size(11.5).color(theme::MUTED));
         });
@@ -1646,6 +1601,174 @@ impl ClipardosApp {
         if test_sound {
             sound::play(&self.cfg);
         }
+    }
+
+    fn update_banner(&mut self, ui: &mut egui::Ui) {
+        if self.updater.dismissed {
+            return;
+        }
+        let state = self.updater.state.clone();
+        match state {
+            UpdateState::Available(info) => {
+                egui::Frame::none()
+                    .fill(theme::ACCENT_SOFT)
+                    .stroke(Stroke::new(1.0_f32, theme::ACCENT))
+                    .rounding(12.0)
+                    .inner_margin(Margin::symmetric(18.0, 14.0))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.vertical(|ui| {
+                                let ver = info.version.to_string();
+                                ui.label(
+                                    RichText::new(tf("Nueva versión disponible: {}", &[&ver]))
+                                        .family(theme::bold())
+                                        .size(14.5)
+                                        .color(theme::WHITE),
+                                );
+                                let cur = current_version().to_string();
+                                let detail = if info.size > 0 {
+                                    tf("Tenés {} · descarga {}", &[&cur, &theme::fmt_bytes(info.size as f64)])
+                                } else {
+                                    tf("Tenés {}", &[&cur])
+                                };
+                                ui.label(RichText::new(detail).size(12.5).color(theme::ACCENT_TEXT));
+                                if !info.notes.is_empty() {
+                                    let preview = info.notes.lines().next().unwrap_or("").trim();
+                                    if !preview.is_empty() {
+                                        let short: String = preview.chars().take(120).collect();
+                                        ui.label(RichText::new(short).size(12.0).color(theme::TEXT));
+                                    }
+                                }
+                                if self.recording {
+                                    ui.label(RichText::new(t("Detené la grabación antes de actualizar.")).size(12.0).color(theme::WARN));
+                                }
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if theme::button(ui, "Más tarde", theme::Kind::Ghost).clicked() {
+                                    self.updater.dismissed = true;
+                                }
+                                if theme::button(ui, "Ver cambios", theme::Kind::Secondary).clicked() {
+                                    open_release_url(&info.html_url);
+                                }
+                                if ui.add_enabled_ui(!self.recording, |ui| theme::button(ui, "Actualizar ahora", theme::Kind::Primary)).inner.clicked() {
+                                    self.updater.start_update(info.clone());
+                                }
+                            });
+                        });
+                    });
+                ui.add_space(14.0);
+            }
+            UpdateState::Downloading(info) => {
+                let (done, total) = self.updater.download_progress();
+                egui::Frame::none()
+                    .fill(theme::CARD)
+                    .stroke(Stroke::new(1.0_f32, theme::ACCENT))
+                    .rounding(12.0)
+                    .inner_margin(Margin::symmetric(18.0, 14.0))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let label = if total > 0 {
+                                tf("Descargando {} · {} / {}", &[&info.tag, &theme::fmt_bytes(done as f64), &theme::fmt_bytes(total as f64)])
+                            } else {
+                                tf("Descargando {} · {}", &[&info.tag, &theme::fmt_bytes(done as f64)])
+                            };
+                            ui.label(RichText::new(label).family(theme::bold()).size(13.5).color(theme::TEXT));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if theme::button(ui, "Cancelar", theme::Kind::Secondary).clicked() {
+                                    self.updater.cancel_download();
+                                }
+                            });
+                        });
+                        if total > 0 {
+                            ui.add_space(6.0);
+                            let frac = (done as f32 / total as f32).clamp(0.0, 1.0);
+                            ui.add(egui::ProgressBar::new(frac).desired_height(6.0));
+                        }
+                    });
+                ui.add_space(14.0);
+            }
+            UpdateState::Installing(info) => {
+                egui::Frame::none()
+                    .fill(theme::CARD)
+                    .stroke(Stroke::new(1.0_f32, theme::GOOD))
+                    .rounding(12.0)
+                    .inner_margin(Margin::symmetric(18.0, 14.0))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new(tf("Instalando {} y reiniciando Clipardos...", &[&info.tag])).family(theme::bold()).size(13.5).color(theme::GOOD));
+                    });
+                ui.add_space(14.0);
+            }
+            _ => {}
+        }
+    }
+
+    fn updates_panel(&mut self, ui: &mut egui::Ui) {
+        let cur = current_version().to_string();
+        let state = self.updater.state.clone();
+        let recording = self.recording;
+        let (done, total) = self.updater.download_progress();
+        theme::panel(ui, "Actualizaciones", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(tf("Versión actual: {}", &[&cur])).size(13.5).color(theme::TEXT));
+                    let (msg, color) = match &state {
+                        UpdateState::Idle => (t("Todavía no se buscó una actualización.").to_string(), theme::MUTED),
+                        UpdateState::Checking => (t("Buscando actualizaciones...").to_string(), theme::MUTED),
+                        UpdateState::UpToDate => (t("Tenés la última versión instalada.").to_string(), theme::GOOD),
+                        UpdateState::Available(info) => (tf("Hay una versión nueva disponible: {}", &[&info.version.to_string()]), theme::ACCENT_TEXT),
+                        UpdateState::Downloading(info) => (
+                            if total > 0 {
+                                tf("Descargando {} · {} / {}", &[&info.tag, &theme::fmt_bytes(done as f64), &theme::fmt_bytes(total as f64)])
+                            } else {
+                                tf("Descargando {} · {}", &[&info.tag, &theme::fmt_bytes(done as f64)])
+                            },
+                            theme::TEXT,
+                        ),
+                        UpdateState::Installing(info) => (tf("Instalando {} y reiniciando Clipardos...", &[&info.tag]), theme::GOOD),
+                        UpdateState::Error(err) => (tf("No se pudo comprobar actualizaciones: {}", &[err]), theme::DANGER),
+                    };
+                    ui.label(RichText::new(msg).size(12.5).color(color));
+                    if recording && matches!(state, UpdateState::Available(_)) {
+                        ui.label(RichText::new(t("Detené la grabación antes de actualizar.")).size(12.0).color(theme::WARN));
+                    }
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    match &state {
+                        UpdateState::Available(info) => {
+                            if theme::button(ui, "Buscar actualizaciones", theme::Kind::Secondary).clicked() {
+                                self.updater.check_now();
+                            }
+                            if theme::button(ui, "Ver cambios", theme::Kind::Secondary).clicked() {
+                                open_release_url(&info.html_url);
+                            }
+                            if ui.add_enabled_ui(!recording, |ui| theme::button(ui, "Actualizar ahora", theme::Kind::Primary)).inner.clicked() {
+                                self.updater.start_update(info.clone());
+                            }
+                        }
+                        UpdateState::Downloading(_) => {
+                            if theme::button(ui, "Cancelar", theme::Kind::Secondary).clicked() {
+                                self.updater.cancel_download();
+                            }
+                        }
+                        UpdateState::Checking | UpdateState::Installing(_) => {
+                            ui.add_enabled_ui(false, |ui| theme::button(ui, "Buscar actualizaciones", theme::Kind::Secondary));
+                        }
+                        _ => {
+                            if theme::button(ui, "Buscar actualizaciones", theme::Kind::Secondary).clicked() {
+                                self.updater.check_now();
+                            }
+                        }
+                    }
+                });
+            });
+            if matches!(state, UpdateState::Downloading(_)) && total > 0 {
+                let frac = (done as f32 / total as f32).clamp(0.0, 1.0);
+                ui.add(egui::ProgressBar::new(frac).desired_height(6.0));
+            }
+        });
     }
 }
 
@@ -1828,7 +1951,17 @@ fn read_clips(folder: &Path) -> Vec<PathBuf> {
 }
 
 fn is_clip(path: &Path) -> bool {
-    matches!(path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(), Some("mp4" | "mkv" | "mov" | "ts" | "webm"))
+    let ext_ok = matches!(
+        path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(),
+        Some("mp4" | "mkv" | "mov" | "ts" | "webm")
+    );
+    if !ext_ok {
+        return false;
+    }
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_ascii_lowercase();
+    !name.contains(crate::editor::library::TMP_TAG)
+        && !name.ends_with(".grabando.mp4")
+        && !name.ends_with(".clipardos.mp4")
 }
 
 fn open_folder(path: &Path) {
@@ -1855,8 +1988,4 @@ fn load_github(ctx: &egui::Context, px: usize) -> Option<egui::TextureHandle> {
     let size = [image.width() as usize, image.height() as usize];
     let pixels = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
     Some(ctx.load_texture(format!("github-{px}"), pixels, egui::TextureOptions::NEAREST))
-}
-
-fn open_url(url: &str) {
-    let _ = std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn();
 }

@@ -1,9 +1,14 @@
+use std::sync::atomic::{fence, AtomicU32, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::core::w;
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, INVALID_HANDLE_VALUE};
+use windows::Win32::System::Memory::{
+    CreateFileMappingW, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_ALL_ACCESS, FILE_MAP_READ,
+    MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
+};
 use windows::Win32::System::Threading::CreateMutexW;
 
 use super::keys::{GlobalCommand, HotkeyManager, SaveSink};
@@ -29,14 +34,15 @@ pub fn running() -> bool {
 
 pub fn run() {
     let Some(guard) = acquire() else { return };
-
+    init_ipc();
     let mut cfg = config::load();
     i18n::aplicar(&cfg);
     let (commands_tx, commands_rx) = mpsc::channel::<GlobalCommand>();
     let save_sink: SaveSink = Arc::new(Mutex::new(None));
     let tray_slot: Arc<Mutex<Option<Tray>>> = Arc::new(Mutex::new(None));
 
-    let mut recorder = start(&cfg, &save_sink, &tray_slot);
+    let open_after_save = Arc::new(std::sync::atomic::AtomicBool::new(cfg.open_folder_after_save));
+    let mut recorder = start(&cfg, &save_sink, &tray_slot, &open_after_save);
     log::log("grabadora en la bandeja (sin ventana)");
 
     let tray = Tray::start(commands_tx.clone(), save_sink.clone(), None);
@@ -66,6 +72,7 @@ pub fn run() {
         };
         if suspended_until.is_some_and(|until| Instant::now() >= until) {
             suspended_until = None;
+            set_hotkeys_suspended(false);
             hotkeys.update(&cfg);
         }
         let Some(command) = command else { continue };
@@ -93,7 +100,7 @@ pub fn run() {
                         update_state(|s| { s.running = false; s.status = "En pausa".into(); });
                         None
                     }
-                    None => start(&cfg, &save_sink, &tray_slot),
+                    None => start(&cfg, &save_sink, &tray_slot, &open_after_save),
                 };
             }
             GlobalCommand::ToggleMic => {
@@ -106,20 +113,24 @@ pub fn run() {
             }
             GlobalCommand::Reload => {
                 cfg = config::load();
+                open_after_save.store(cfg.open_folder_after_save, Ordering::Relaxed);
                 i18n::aplicar(&cfg);
                 if let Some(recorder) = recorder.as_ref() {
                     recorder.update(cfg.clone());
                 }
                 if suspended_until.is_none() {
+                    set_hotkeys_suspended(false);
                     hotkeys.update(&cfg);
                 }
             }
             GlobalCommand::SuspendHotkeys(suspend) => {
                 if suspend {
-                    hotkeys.clear();
+                    hotkeys.clear_sync();
+                    set_hotkeys_suspended(true);
                     suspended_until = Some(Instant::now() + Duration::from_secs(20));
                 } else {
                     suspended_until = None;
+                    set_hotkeys_suspended(false);
                     hotkeys.update(&cfg);
                 }
             }
@@ -156,8 +167,8 @@ pub fn open_window() {
     }
 }
 
-fn start(cfg: &Config, save_sink: &SaveSink, tray_slot: &Arc<Mutex<Option<Tray>>>) -> Option<Recorder> {
-    let notify = notify(tray_slot.clone());
+fn start(cfg: &Config, save_sink: &SaveSink, tray_slot: &Arc<Mutex<Option<Tray>>>, open_after_save: &Arc<std::sync::atomic::AtomicBool>) -> Option<Recorder> {
+    let notify = notify(tray_slot.clone(), open_after_save.clone());
     let recorder = Recorder::start(cfg.clone(), notify);
     if let Ok(mut sink) = save_sink.lock() {
         *sink = Some(recorder.sender());
@@ -176,8 +187,141 @@ fn acquire() -> Option<HANDLE> {
     Some(handle)
 }
 
-pub fn state_path() -> std::path::PathBuf {
-    config::data_root().join("estado.txt")
+const IPC_MAGIC: u32 = 0x434C_4950;
+const IPC_NAME: windows::core::PCWSTR = w!("Local\\Clipardos.Ipc.v1");
+
+#[repr(C)]
+struct SharedBlock {
+    magic: u32,
+    seq: AtomicU32,
+    running: u8,
+    recording: u8,
+    recording_paused: u8,
+    levels: [u8; 3],
+    hotkeys_suspended: u8,
+    _pad: u8,
+    recording_at: u64,
+    game_len: u16,
+    status_len: u16,
+    problem_len: u16,
+    _pad2: u16,
+    game: [u8; 256],
+    status: [u8; 256],
+    problem: [u8; 512],
+}
+
+struct Mapping {
+    handle: HANDLE,
+    view: MEMORY_MAPPED_VIEW_ADDRESS,
+}
+
+unsafe impl Send for Mapping {}
+unsafe impl Sync for Mapping {}
+
+impl Mapping {
+    fn create() -> Option<Self> {
+        unsafe {
+            let size = std::mem::size_of::<SharedBlock>().max(4096) as u32;
+            let handle = CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE, 0, size, IPC_NAME).ok()?;
+            let view = MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, std::mem::size_of::<SharedBlock>());
+            if view.Value.is_null() {
+                let _ = CloseHandle(handle);
+                return None;
+            }
+            let block = &mut *(view.Value as *mut SharedBlock);
+            if block.magic != IPC_MAGIC {
+                std::ptr::write_bytes(view.Value, 0, std::mem::size_of::<SharedBlock>());
+                block.magic = IPC_MAGIC;
+            }
+            Some(Self { handle, view })
+        }
+    }
+
+    fn open_read() -> Option<Self> {
+        unsafe {
+            let handle = OpenFileMappingW(FILE_MAP_READ.0, false, IPC_NAME).ok()?;
+            let view = MapViewOfFile(handle, FILE_MAP_READ, 0, 0, std::mem::size_of::<SharedBlock>());
+            if view.Value.is_null() {
+                let _ = CloseHandle(handle);
+                return None;
+            }
+            Some(Self { handle, view })
+        }
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = UnmapViewOfFile(self.view);
+            let _ = CloseHandle(self.handle);
+        }
+    }
+}
+
+static IPC_WRITER: OnceLock<Mutex<Option<Mapping>>> = OnceLock::new();
+
+fn init_ipc() {
+    let cell = IPC_WRITER.get_or_init(|| Mutex::new(Mapping::create()));
+    if let Ok(mut guard) = cell.lock() {
+        if guard.is_none() {
+            *guard = Mapping::create();
+        }
+    }
+}
+
+fn copy_str(dst: &mut [u8], s: &str) -> u16 {
+    let bytes = s.as_bytes();
+    let mut n = bytes.len().min(dst.len());
+    while n > 0 && !s.is_char_boundary(n) {
+        n -= 1;
+    }
+    dst[..n].copy_from_slice(&bytes[..n]);
+    n as u16
+}
+
+fn read_str(src: &[u8], len: u16) -> String {
+    let n = (len as usize).min(src.len());
+    String::from_utf8_lossy(&src[..n]).into_owned()
+}
+
+fn write_ipc(f: impl FnOnce(&mut SharedBlock)) {
+    let cell = IPC_WRITER.get_or_init(|| Mutex::new(Mapping::create()));
+    let Ok(guard) = cell.lock() else { return };
+    let Some(map) = guard.as_ref() else { return };
+    unsafe {
+        let block = &mut *(map.view.Value as *mut SharedBlock);
+        let seq = block.seq.load(Ordering::Relaxed).wrapping_add(1) | 1;
+        block.seq.store(seq, Ordering::Release);
+        fence(Ordering::Release);
+        f(block);
+        fence(Ordering::Release);
+        block.seq.store(seq.wrapping_add(1), Ordering::Release);
+    }
+}
+
+fn read_ipc<T>(f: impl Fn(&SharedBlock) -> T) -> Option<T> {
+    let map = Mapping::open_read()?;
+    unsafe {
+        let block = &*(map.view.Value as *const SharedBlock);
+        if block.magic != IPC_MAGIC {
+            return None;
+        }
+        for _ in 0..8 {
+            let s1 = block.seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            fence(Ordering::Acquire);
+            let value = f(block);
+            fence(Ordering::Acquire);
+            if block.seq.load(Ordering::Acquire) == s1 {
+                return Some(value);
+            }
+        }
+    }
+    None
 }
 
 #[derive(Clone, Default)]
@@ -197,18 +341,16 @@ pub struct State {
 }
 
 pub fn read_state() -> State {
-    let text = std::fs::read_to_string(state_path()).unwrap_or_default();
-    let mut lines = text.lines();
-    let mut next = || lines.next().unwrap_or("").trim().to_string();
-    let mut state = State {
-        running: next() == "1",
-        game: next(),
-        status: next(),
-        recording: next() == "1",
-        problem: next(),
-        recording_at: lines.next().unwrap_or("0").trim().parse().unwrap_or(0),
-        recording_paused: lines.next().unwrap_or("0").trim() == "1",
-    };
+    let mut state = read_ipc(|block| State {
+        running: block.running != 0,
+        game: read_str(&block.game, block.game_len),
+        status: read_str(&block.status, block.status_len),
+        recording: block.recording != 0,
+        problem: read_str(&block.problem, block.problem_len),
+        recording_at: block.recording_at,
+        recording_paused: block.recording_paused != 0,
+    })
+    .unwrap_or_default();
 
     if state.running && !running() {
         state.running = false;
@@ -224,47 +366,68 @@ pub fn read_state() -> State {
 fn update_state(change: impl FnOnce(&mut State)) {
     let mut state = read_state();
     change(&mut state);
-    let _ = std::fs::create_dir_all(config::data_root());
-    let text = format!(
-        "{}
-{}
-{}
-{}
-{}
-{}
-{}
-",
-        if state.running { 1 } else { 0 },
-        state.game,
-        state.status,
-        if state.recording { 1 } else { 0 },
-        state.problem,
-        state.recording_at,
-        if state.recording_paused { 1 } else { 0 }
-    );
-    config::write_atomic(&state_path(), &text);
-}
-
-pub fn levels_path() -> std::path::PathBuf {
-    config::data_root().join("niveles.txt")
+    write_ipc(|block| {
+        block.running = if state.running { 1 } else { 0 };
+        block.recording = if state.recording { 1 } else { 0 };
+        block.recording_paused = if state.recording_paused { 1 } else { 0 };
+        block.recording_at = state.recording_at;
+        block.game_len = copy_str(&mut block.game, &state.game);
+        block.status_len = copy_str(&mut block.status, &state.status);
+        block.problem_len = copy_str(&mut block.problem, &state.problem);
+    });
 }
 
 pub fn read_levels() -> [u8; 3] {
-    let text = std::fs::read_to_string(levels_path()).unwrap_or_default();
-    let mut levels = [0u8; 3];
-    for (place, part) in levels.iter_mut().zip(text.split_whitespace()) {
-        *place = part.parse().unwrap_or(0).min(100);
+    read_ipc(|block| [block.levels[0].min(100), block.levels[1].min(100), block.levels[2].min(100)]).unwrap_or([0; 3])
+}
+
+pub fn hotkeys_suspended() -> bool {
+    read_ipc(|block| block.hotkeys_suspended != 0).unwrap_or(false)
+}
+
+fn set_hotkeys_suspended(suspended: bool) {
+    write_ipc(|block| {
+        block.hotkeys_suspended = if suspended { 1 } else { 0 };
+    });
+}
+
+fn update_levels(levels: [u8; 3]) {
+    write_ipc(|block| {
+        block.levels = [levels[0].min(100), levels[1].min(100), levels[2].min(100)];
+    });
+}
+
+fn scan_pending_recordings(folder: &std::path::Path, pendientes: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(folder) else { return };
+    let tmp_marker = format!(".{}.mp4", crate::editor::library::TMP_TAG);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Ok(sub) = std::fs::read_dir(&path) {
+                for sub_entry in sub.flatten() {
+                    let sub_path = sub_entry.path();
+                    let name = sub_path.to_string_lossy();
+                    if name.ends_with(".grabando.mp4") {
+                        pendientes.push(sub_path);
+                    } else if name.ends_with(&tmp_marker) {
+                        let _ = std::fs::remove_file(&sub_path);
+                    }
+                }
+            }
+            continue;
+        }
+        let name = path.to_string_lossy();
+        if name.ends_with(".grabando.mp4") {
+            pendientes.push(path);
+        } else if name.ends_with(&tmp_marker) {
+            let _ = std::fs::remove_file(&path);
+        }
     }
-    levels
 }
 
 fn recuperar_grabaciones(folder: &std::path::Path, tray_slot: &Arc<Mutex<Option<Tray>>>) {
-    let Ok(entries) = std::fs::read_dir(folder) else { return };
-    let pendientes: Vec<std::path::PathBuf> = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.to_string_lossy().ends_with(".grabando.mp4"))
-        .collect();
+    let mut pendientes = Vec::new();
+    scan_pending_recordings(folder, &mut pendientes);
     if pendientes.is_empty() {
         return;
     }
@@ -290,7 +453,7 @@ fn recuperar_grabaciones(folder: &std::path::Path, tray_slot: &Arc<Mutex<Option<
     });
 }
 
-fn notify(tray_slot: Arc<Mutex<Option<Tray>>>) -> Notify {
+fn notify(tray_slot: Arc<Mutex<Option<Tray>>>, open_after_save: Arc<std::sync::atomic::AtomicBool>) -> Notify {
 
     let last_levels = Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX));
 
@@ -323,6 +486,11 @@ fn notify(tray_slot: Arc<Mutex<Option<Tray>>>) -> Notify {
             Event::Saved(path) => {
                 let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 globo = Some(("Clip guardado".into(), name));
+                if open_after_save.load(Ordering::Relaxed) {
+                    if let Some(parent) = path.parent() {
+                        crate::ui_kit::window::open_folder(parent);
+                    }
+                }
                 let base = buffering.lock().map(|s| s.clone()).unwrap_or_default();
                 text = Some(if base.is_empty() {
                     format!("Clipardos - {}", crate::i18n::estado("Listo"))
@@ -380,6 +548,11 @@ fn notify(tray_slot: Arc<Mutex<Option<Tray>>>) -> Notify {
             Event::Recorded(path) => {
                 let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 globo = Some(("Grabación terminada".into(), name));
+                if open_after_save.load(Ordering::Relaxed) {
+                    if let Some(parent) = path.parent() {
+                        crate::ui_kit::window::open_folder(parent);
+                    }
+                }
                 let base = buffering.lock().map(|s| s.clone()).unwrap_or_default();
                 text = Some(if base.is_empty() {
                     format!("Clipardos - {}", crate::i18n::estado("Listo"))
@@ -421,8 +594,7 @@ fn notify(tray_slot: Arc<Mutex<Option<Tray>>>) -> Notify {
             Event::Levels(levels) => {
                 let packed = (levels[0] as u32) << 16 | (levels[1] as u32) << 8 | levels[2] as u32;
                 if last_levels.swap(packed, std::sync::atomic::Ordering::Relaxed) != packed {
-                    config::write_atomic(&levels_path(), &format!("{} {} {}
-", levels[0], levels[1], levels[2]));
+                    update_levels(levels);
                 }
             }
             Event::Problem(message) => {

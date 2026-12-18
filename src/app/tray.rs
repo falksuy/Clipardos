@@ -251,11 +251,21 @@ fn set_text(target: &mut [u16], text: &str) {
     target[..wide.len()].copy_from_slice(&wide);
 }
 
+static LAST_OPEN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == CALLBACK {
         let event = (lparam.0 & 0xFFFF) as u32;
-        if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK {
-            super::host::open_window();
+        if event == WM_LBUTTONUP {
+            let now = windows::Win32::System::SystemInformation::GetTickCount64();
+            let prev = LAST_OPEN_MS.load(std::sync::atomic::Ordering::Relaxed);
+            if now.saturating_sub(prev) >= 350 {
+                LAST_OPEN_MS.store(now, std::sync::atomic::Ordering::Relaxed);
+                super::host::open_window();
+            }
+            return LRESULT(0);
+        }
+        if event == WM_LBUTTONDBLCLK {
             return LRESULT(0);
         }
         let thread = windows::Win32::System::Threading::GetCurrentThreadId();

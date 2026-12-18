@@ -187,12 +187,7 @@ impl Config {
             log::warn("no se pudo serializar la configuración");
             return;
         };
-        let tmp = path.with_extension("json.tmp");
-        if fs::write(&tmp, &text).is_ok() && fs::rename(&tmp, &path).is_ok() {
-            return;
-        }
-        let _ = fs::remove_file(&tmp);
-        if let Err(e) = fs::write(&path, &text) {
+        if let Err(e) = write_atomic_bytes(&path, text.as_bytes()) {
             log::warn(&format!("no se pudo guardar la configuración: {e}"));
         }
     }
@@ -236,8 +231,19 @@ impl Config {
         if self.filename_template.trim().is_empty() {
             self.filename_template = "Clipardos_{date}_{time}".into();
         }
-        if !self.hotkey_save.contains('+') && self.hotkey_save.len() > 3 {
+        if crate::app::keys::parse(&self.hotkey_save).is_none() {
             self.hotkey_save = "F6".into();
+        }
+        for key in [
+            &mut self.hotkey_buffer,
+            &mut self.hotkey_mic,
+            &mut self.hotkey_record,
+            &mut self.hotkey_pause_record,
+            &mut self.hotkey_stop_record,
+        ] {
+            if !key.trim().is_empty() && crate::app::keys::parse(key).is_none() {
+                key.clear();
+            }
         }
         let idioma = self.language.trim().to_ascii_lowercase();
         self.language = match idioma.as_str() {
@@ -251,10 +257,12 @@ impl Config {
     }
 
     pub fn video_size(&self, native: (u32, u32)) -> (u32, u32) {
+        if native.0 == 0 || native.1 == 0 {
+            return (2, 2);
+        }
         let (w, h) = if self.resolution == 0 {
             native
         } else if self.resolution == 1 {
-
             (self.custom_width, self.custom_height)
         } else {
             let short = self.resolution;
@@ -284,9 +292,6 @@ impl Config {
         }
         name
     }
-}
-
-impl Config {
 
     pub fn record_name(&self) -> String {
         let (date, time) = chrono_like_now();
@@ -299,10 +304,28 @@ fn even(v: u32) -> u32 {
 }
 
 pub fn write_atomic(path: &std::path::Path, text: &str) {
-    let temp = path.with_extension("tmp");
-    if std::fs::write(&temp, text).is_ok() && std::fs::rename(&temp, path).is_err() {
-        let _ = std::fs::remove_file(&temp);
+    let _ = write_atomic_bytes(path, text.as_bytes());
+}
+
+pub fn write_atomic_bytes(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let ext = match path.extension().and_then(|e| e.to_str()) {
+        Some(prev) => format!("{prev}.tmp"),
+        None => "tmp".to_string(),
+    };
+    let temp = path.with_extension(ext);
+    let mut file = fs::OpenOptions::new().write(true).create(true).truncate(true).open(&temp)?;
+    if let Err(err) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&temp);
+        return Err(err);
     }
+    drop(file);
+    if let Err(err) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 pub fn date_stamp() -> String {
@@ -393,4 +416,28 @@ pub fn ensure_dirs() -> Result<()> {
     fs::create_dir_all(data_root()).context("crear carpeta de datos")?;
     fs::create_dir_all(log_dir()).context("crear carpeta de registros")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_multi_char_hotkeys() {
+        let mut cfg = Config::default();
+        cfg.hotkey_save = "PrintScreen".into();
+        cfg.hotkey_record = "InvalidKeyName".into();
+        cfg.normalize();
+        assert_eq!(cfg.hotkey_save, "PrintScreen");
+        assert_eq!(cfg.hotkey_record, "");
+    }
+
+    #[test]
+    fn video_size_handles_zero_and_scales_even() {
+        let mut cfg = Config::default();
+        cfg.resolution = 1080;
+        assert_eq!(cfg.video_size((0, 1080)), (2, 2));
+        assert_eq!(cfg.video_size((2560, 1440)), (1920, 1080));
+        assert_eq!(cfg.video_size((1080, 1920)), (1080, 1920));
+    }
 }

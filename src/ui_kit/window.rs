@@ -101,6 +101,7 @@ pub fn single_instance(mutex: windows::core::PCWSTR, title: &str) -> Option<wind
     if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
         return Some(guard);
     }
+    unsafe { let _ = CloseHandle(guard); }
     if let Some(handle) = find_own_window(title) {
 
         bring_forward(handle, false);
