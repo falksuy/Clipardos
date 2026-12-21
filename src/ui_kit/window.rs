@@ -11,17 +11,28 @@ const CLOSE_GUARD_ID: usize = 0x434C_4950;
 
 unsafe extern "system" fn close_guard(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _id: usize, _data: usize) -> LRESULT {
     use windows::Win32::UI::Shell::DefSubclassProc;
-    use windows::Win32::UI::WindowsAndMessaging::WM_CLOSE;
-    if msg != WM_CLOSE || !CLOSE_TO_TRAY.load(Ordering::Relaxed) || !crate::app::host::running() {
-        return DefSubclassProc(hwnd, msg, wparam, lparam);
+    use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, IsWindowVisible, WM_CLOSE, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN};
+    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN || (msg == WM_KEYUP && wparam.0 as u32 == 0x2C))
+        && crate::app::keys::is_capturing()
+        && crate::app::keys::on_window_key(msg, wparam.0 as u32, lparam.0)
+    {
+        return LRESULT(0);
     }
-    crate::log::log("ventana: la X la guarda en la bandeja (el proceso sigue vivo)");
-
-    crate::app::ui::HIDE_REQUESTED.store(true, Ordering::Relaxed);
-    if let Some(ctx) = crate::app::ui::CONTEXT.get() {
-        ctx.request_repaint();
+    if msg == WM_CLOSE {
+        if CLOSE_TO_TRAY.load(Ordering::Relaxed) && crate::app::host::running() {
+            crate::log::log("ventana: la X la guarda en la bandeja (el proceso sigue vivo)");
+            crate::app::ui::HIDE_REQUESTED.store(true, Ordering::Relaxed);
+            if let Some(ctx) = crate::app::ui::CONTEXT.get() {
+                ctx.request_repaint();
+            }
+            return LRESULT(0);
+        }
+        if !IsWindowVisible(hwnd).as_bool() {
+            let _ = DestroyWindow(hwnd);
+            return LRESULT(0);
+        }
     }
-    LRESULT(0)
+    DefSubclassProc(hwnd, msg, wparam, lparam)
 }
 
 pub fn guard_close(title: &str) {
@@ -228,4 +239,100 @@ pub fn window_options(title: &str, min: [f32; 2]) -> eframe::NativeOptions {
 pub fn open_folder(dir: &std::path::Path) {
     let _ = std::fs::create_dir_all(dir);
     let _ = std::process::Command::new("explorer").arg(dir).spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::HINSTANCE;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::Shell::{RemoveWindowSubclass, SetWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SendMessageW, HWND_MESSAGE,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WM_KEYDOWN, WNDCLASSW,
+    };
+
+    unsafe extern "system" fn test_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    #[test]
+    fn subclass_captures_keydown_into_active_hotkey_queue_when_capturing() {
+        let _test_guard = crate::app::keys::TEST_CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let hook = crate::app::keys::CaptureHook::start(egui::Context::default());
+        unsafe {
+            let module = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
+            let instance = HINSTANCE::from(module);
+            let class_name = w!("ClipardosSubclassKeyTest");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(test_wndproc),
+                hInstance: instance,
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                class_name,
+                w!("Test"),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                None,
+                instance,
+                None,
+            )
+            .unwrap();
+            assert!(SetWindowSubclass(hwnd, Some(close_guard), CLOSE_GUARD_ID + 1, 0).as_bool());
+            let _ = SendMessageW(hwnd, WM_KEYDOWN, WPARAM(0x7A), LPARAM(0));
+            assert_eq!(
+                hook.pop(),
+                Some(crate::app::keys::CaptureEvent::Combo { text: "F11".into(), mods: 0, vk: 0x7A })
+            );
+            let _ = RemoveWindowSubclass(hwnd, Some(close_guard), CLOSE_GUARD_ID + 1);
+            let _ = DestroyWindow(hwnd);
+        }
+        drop(hook);
+    }
+
+    #[test]
+    fn close_guard_destroys_hidden_window_when_closing_directly() {
+        use windows::Win32::UI::WindowsAndMessaging::{IsWindow, WM_CLOSE};
+        let prev = CLOSE_TO_TRAY.swap(false, Ordering::Relaxed);
+        unsafe {
+            let module = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
+            let instance = HINSTANCE::from(module);
+            let class_name = w!("ClipardosSubclassCloseTest");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(test_wndproc),
+                hInstance: instance,
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                class_name,
+                w!("CloseTest"),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                instance,
+                None,
+            )
+            .unwrap();
+            assert!(SetWindowSubclass(hwnd, Some(close_guard), CLOSE_GUARD_ID + 2, 0).as_bool());
+            let _ = SendMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            assert!(!IsWindow(hwnd).as_bool());
+        }
+        CLOSE_TO_TRAY.store(prev, Ordering::Relaxed);
+    }
 }

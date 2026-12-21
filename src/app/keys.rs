@@ -1,9 +1,9 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering as AtomOrd};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering as AtomOrd};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use windows::core::{w, PCWSTR};
@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WNDCLASSW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, GetKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 
 use crate::config::Config;
@@ -31,6 +31,7 @@ pub type SaveSink = Arc<Mutex<Option<Sender<RecorderCommand>>>>;
 static ATAJOS: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
 static VENTANA: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static ULTIMO: Mutex<Option<(usize, i64)>> = Mutex::new(None);
+static GANCHO_HELD: AtomicU32 = AtomicU32::new(0);
 
 fn modificadores() -> u32 {
     let activo = |vk: u16| unsafe { GetAsyncKeyState(vk as i32) as u16 & 0x8000 != 0 };
@@ -42,15 +43,42 @@ fn modificadores() -> u32 {
     mods
 }
 
+fn current_mods(alt_down: bool) -> u32 {
+    let mut mods = modificadores();
+    if alt_down {
+        mods |= MOD_ALT.0;
+    }
+    mods
+}
+
+fn window_mods(alt_down: bool) -> u32 {
+    let activo = |vk: u16| unsafe { ((GetKeyState(vk as i32) | GetAsyncKeyState(vk as i32)) as u16 & 0x8000) != 0 };
+    let mut mods = 0u32;
+    if activo(VK_CONTROL.0) { mods |= MOD_CONTROL.0; }
+    if activo(VK_SHIFT.0) { mods |= MOD_SHIFT.0; }
+    if alt_down || activo(VK_MENU.0) { mods |= MOD_ALT.0; }
+    if activo(VK_LWIN.0) || activo(VK_RWIN.0) { mods |= MOD_WIN.0; }
+    mods
+}
+
 unsafe extern "system" fn gancho(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0 && (wparam.0 == WM_KEYDOWN as usize || wparam.0 == WM_SYSKEYDOWN as usize) {
+    if code >= 0 {
         let info = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-        let mods = modificadores();
-        if let Ok(lista) = ATAJOS.lock() {
-            if let Some(index) = lista.iter().position(|(m, v)| *v == info.vkCode && *m == mods) {
-                let ventana = HWND(VENTANA.load(std::sync::atomic::Ordering::Relaxed) as *mut core::ffi::c_void);
-                if !ventana.is_invalid() {
-                    let _ = PostMessageW(ventana, WM_HOTKEY, WPARAM(index + 1), LPARAM(0));
+        let msg = wparam.0 as u32;
+        if msg == WM_KEYUP || msg == WM_SYSKEYUP {
+            let _ = GANCHO_HELD.compare_exchange(info.vkCode, 0, AtomOrd::Relaxed, AtomOrd::Relaxed);
+        } else if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && !is_modifier_vk(info.vkCode) {
+            let prev = GANCHO_HELD.swap(info.vkCode, AtomOrd::Relaxed);
+            if prev == info.vkCode && (GetAsyncKeyState(info.vkCode as i32) as u16 & 0x8000) != 0 {
+                return CallNextHookEx(None, code, wparam, lparam);
+            }
+            let mods = current_mods((info.flags.0 & 0x20) != 0);
+            if let Ok(lista) = ATAJOS.lock() {
+                if let Some(index) = lista.iter().position(|(m, v)| *v == info.vkCode && *m == mods) {
+                    let ventana = HWND(VENTANA.load(std::sync::atomic::Ordering::Relaxed) as *mut core::ffi::c_void);
+                    if !ventana.is_invalid() {
+                        let _ = PostMessageW(ventana, WM_HOTKEY, WPARAM(index + 1), LPARAM(0));
+                    }
                 }
             }
         }
@@ -152,7 +180,7 @@ fn run(
         let gancho_ll = SetWindowsHookExW(WH_KEYBOARD_LL, Some(gancho), instance, 0).ok();
         if gancho_ll.is_none() { log::warn("no se pudo instalar el gancho de teclado; los atajos pueden no andar dentro de los juegos"); }
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             if msg.message == WM_APP + 1 {
                 let mut acks = Vec::new();
                 let mut latest = None;
@@ -324,6 +352,8 @@ fn vk_of(key: &str) -> Option<u32> {
         "\\" | "backslash" => 0xDC,
         "]" | "rbracket" | "closebracket" => 0xDD,
         "'" | "quote" => 0xDE,
+        "|" => 0xDC,
+        "<" | "oem102" => 0xE2,
         "*" | "multiply" => 0x6A,
         "add" => 0x6B,
         "subtract" => 0x6D,
@@ -347,6 +377,21 @@ pub enum CaptureEvent {
 struct CaptureQueue {
     events: VecDeque<CaptureEvent>,
     held: Option<u32>,
+    last: Option<(u32, u32, Instant)>,
+}
+
+impl CaptureQueue {
+    fn push_key(&mut self, mods: u32, vk: u32) -> bool {
+        if self.last.is_some_and(|(m, k, at)| m == mods && k == vk && at.elapsed() < Duration::from_millis(120)) {
+            return false;
+        }
+        let Some(event) = classify_capture_key(mods, vk) else {
+            return false;
+        };
+        self.last = Some((mods, vk, Instant::now()));
+        self.events.push_back(event);
+        true
+    }
 }
 
 struct CaptureShared {
@@ -355,7 +400,7 @@ struct CaptureShared {
     pid: u32,
     thread_id: AtomicU32,
     stop: AtomicBool,
-    ready: AtomicU8,
+    focused: AtomicBool,
 }
 
 static NEXT_CAPTURE_ID: AtomicU64 = AtomicU64::new(1);
@@ -364,45 +409,44 @@ static ACTIVE_CAPTURE: Mutex<Option<(u64, Arc<CaptureShared>)>> = Mutex::new(Non
 pub struct CaptureHook {
     id: u64,
     shared: Arc<CaptureShared>,
-    handle: Option<thread::JoinHandle<()>>,
 }
 
 impl CaptureHook {
     pub fn start(ctx: egui::Context) -> Self {
         let id = NEXT_CAPTURE_ID.fetch_add(1, AtomOrd::Relaxed);
         let shared = Arc::new(CaptureShared {
-            queue: Mutex::new(CaptureQueue { events: VecDeque::new(), held: None }),
+            queue: Mutex::new(CaptureQueue { events: VecDeque::new(), held: None, last: None }),
             ctx,
             pid: std::process::id(),
             thread_id: AtomicU32::new(0),
             stop: AtomicBool::new(false),
-            ready: AtomicU8::new(0),
+            focused: AtomicBool::new(true),
         });
         if let Ok(mut guard) = ACTIVE_CAPTURE.lock() {
             *guard = Some((id, shared.clone()));
         }
         let inside = shared.clone();
-        let handle = thread::Builder::new()
+        let _ = thread::Builder::new()
             .name("clipardos-key-cap".into())
-            .spawn(move || run_capture(id, inside))
-            .ok();
-        if handle.is_none() {
-            shared.ready.store(2, AtomOrd::Release);
-            if let Ok(mut guard) = ACTIVE_CAPTURE.lock() {
-                if guard.as_ref().is_some_and(|(cur, _)| *cur == id) {
-                    *guard = None;
-                }
-            }
-        }
-        Self { id, shared, handle }
+            .spawn(move || run_capture(id, inside));
+        Self { id, shared }
     }
 
-    pub fn ready(&self) -> u8 {
-        self.shared.ready.load(AtomOrd::Acquire)
+    pub fn set_focused(&self, focused: bool) {
+        self.shared.focused.store(focused, AtomOrd::Release);
     }
 
     pub fn pop(&self) -> Option<CaptureEvent> {
         self.shared.queue.lock().ok()?.events.pop_front()
+    }
+
+    pub fn claim_fallback(&self, mods: u32, vk: u32) -> bool {
+        let Ok(mut q) = self.shared.queue.lock() else { return true };
+        if q.last.is_some_and(|(m, k, at)| m == mods && k == vk && at.elapsed() < Duration::from_millis(120)) {
+            return false;
+        }
+        q.last = Some((mods, vk, Instant::now()));
+        true
     }
 }
 
@@ -417,11 +461,57 @@ impl Drop for CaptureHook {
         let tid = self.shared.thread_id.load(AtomOrd::SeqCst);
         if tid != 0 {
             unsafe { let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)); }
-            if let Some(handle) = self.handle.take() {
-                let _ = handle.join();
-            }
         }
     }
+}
+
+pub(crate) fn is_capturing() -> bool {
+    ACTIVE_CAPTURE
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|(_, s)| !s.stop.load(AtomOrd::Acquire)))
+        .unwrap_or(false)
+}
+
+pub(crate) fn classify_capture_key(mods: u32, vk: u32) -> Option<CaptureEvent> {
+    if vk == 0x1B && mods == 0 {
+        Some(CaptureEvent::Cancel)
+    } else if let Some(text) = combo_from_vk(mods, vk) {
+        Some(CaptureEvent::Combo { text, mods, vk })
+    } else if vk_name(vk).is_some() {
+        Some(CaptureEvent::Invalid)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn on_window_key(msg: u32, vk: u32, lparam: isize) -> bool {
+    if is_modifier_vk(vk) {
+        return false;
+    }
+    let mods = window_mods((lparam & (1 << 29)) != 0);
+    if (vk == 0x09 && (mods == MOD_ALT.0 || mods == MOD_WIN.0)) || (vk == 0x73 && mods == MOD_ALT.0) {
+        return false;
+    }
+    let active = ACTIVE_CAPTURE.lock().ok().and_then(|guard| guard.as_ref().map(|(_, s)| s.clone()));
+    let Some(shared) = active else { return false };
+    if shared.stop.load(AtomOrd::Acquire) {
+        return false;
+    }
+    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && (lparam & (1 << 30)) != 0 {
+        return true;
+    }
+    let (accepted, pushed) = if let Ok(mut q) = shared.queue.lock() {
+        let valid = classify_capture_key(mods, vk).is_some();
+        let pushed = if valid { q.push_key(mods, vk) } else { false };
+        (valid, pushed)
+    } else {
+        (false, false)
+    };
+    if pushed {
+        shared.ctx.request_repaint();
+    }
+    accepted
 }
 
 fn run_capture(id: u64, shared: Arc<CaptureShared>) {
@@ -436,12 +526,11 @@ fn run_capture(id: u64, shared: Arc<CaptureShared>) {
             let instance = HINSTANCE::from(module);
             hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(capture_proc), instance, 0).ok();
         }
-        shared.ready.store(if hook.is_some() { 1 } else { 2 }, AtomOrd::Release);
         shared.ctx.request_repaint();
         if let Some(hook) = hook {
             if !shared.stop.load(AtomOrd::SeqCst) {
                 let mut msg = MSG::default();
-                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                     if shared.stop.load(AtomOrd::Acquire) {
                         break;
                     }
@@ -474,6 +563,9 @@ unsafe extern "system" fn capture_proc(code: i32, wparam: WPARAM, lparam: LPARAM
                     if q.held == Some(vk) {
                         q.held = None;
                     }
+                    if q.last.is_some_and(|(_, k, _)| k == vk) {
+                        q.last = None;
+                    }
                 }
                 return CallNextHookEx(None, code, wparam, lparam);
             }
@@ -486,35 +578,30 @@ unsafe extern "system" fn capture_proc(code: i32, wparam: WPARAM, lparam: LPARAM
                 if !fg.is_invalid() {
                     GetWindowThreadProcessId(fg, Some(&mut fg_pid));
                 }
-                if fg_pid != shared.pid {
+                if fg_pid != shared.pid && !(fg_pid == 0 && shared.focused.load(AtomOrd::Acquire)) {
                     return CallNextHookEx(None, code, wparam, lparam);
                 }
-                let mut mods = modificadores();
-                if (info.flags.0 & 0x20) != 0 {
-                    mods |= MOD_ALT.0;
-                }
+                let mods = current_mods((info.flags.0 & 0x20) != 0);
                 if (vk == 0x09 && (mods == MOD_ALT.0 || mods == MOD_WIN.0)) || (vk == 0x73 && mods == MOD_ALT.0) {
                     return CallNextHookEx(None, code, wparam, lparam);
                 }
-                if let Ok(mut q) = shared.queue.lock() {
-                    if q.held == Some(vk) {
-                        return LRESULT(1);
-                    }
-                    q.held = Some(vk);
-                    let event = if vk == 0x1B && mods == 0 {
-                        Some(CaptureEvent::Cancel)
-                    } else if let Some(text) = combo_from_vk(mods, vk) {
-                        Some(CaptureEvent::Combo { text, mods, vk })
-                    } else if vk_name(vk).is_some() {
-                        Some(CaptureEvent::Invalid)
+                let (consume, repaint) = if let Ok(mut q) = shared.queue.lock() {
+                    if q.held == Some(vk) && (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 {
+                        (true, false)
                     } else {
-                        None
-                    };
-                    if let Some(event) = event {
-                        q.events.push_back(event);
-                        shared.ctx.request_repaint();
-                        return LRESULT(1);
+                        q.held = Some(vk);
+                        let valid = classify_capture_key(mods, vk).is_some();
+                        let pushed = if valid { q.push_key(mods, vk) } else { false };
+                        (valid, pushed)
                     }
+                } else {
+                    (false, false)
+                };
+                if repaint {
+                    shared.ctx.request_repaint();
+                }
+                if consume {
+                    return LRESULT(1);
                 }
             }
         }
@@ -523,7 +610,7 @@ unsafe extern "system" fn capture_proc(code: i32, wparam: WPARAM, lparam: LPARAM
 }
 
 fn is_modifier_vk(vk: u32) -> bool {
-    matches!(vk, 0x00 | 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5 | 0xE7 | 0xFF)
+    matches!(vk, 0x00 | 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5 | 0xE5 | 0xE7 | 0xFF)
 }
 
 pub(crate) fn standalone_vk(vk: u32) -> bool {
@@ -579,6 +666,7 @@ pub(crate) fn vk_name(vk: u32) -> Option<String> {
             0xDC => "\\",
             0xDD => "]",
             0xDE => "'",
+            0xE2 => "<",
             _ => return None,
         }
         .to_string(),
@@ -618,6 +706,9 @@ pub(crate) fn probe(mods: u32, vk: u32) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) static TEST_CAPTURE_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -631,6 +722,7 @@ mod tests {
             (MOD_CONTROL.0, 0x61, "Ctrl+Numpad1"),
             (MOD_WIN.0, b'G' as u32, "Win+G"),
             (MOD_ALT.0, 0x2E, "Alt+Delete"),
+            (MOD_CONTROL.0, 0xE2, "Ctrl+<"),
         ] {
             let text = combo_from_vk(mods, vk).unwrap();
             assert_eq!(text, expected);
@@ -638,6 +730,58 @@ mod tests {
         }
         assert_eq!(combo_from_vk(0, b'S' as u32), None);
         assert_eq!(combo_from_vk(0, 0x20), None);
+    }
+
+    #[test]
+    fn duplicate_hotkey_detection_ignores_casing_and_spaces() {
+        assert_eq!(parse("ctrl + f7"), parse("Ctrl+F7"));
+        assert_eq!(parse(" shift + f10 "), parse("Shift+F10"));
+    }
+
+    #[test]
+    fn window_key_capture_queues_events_without_hook_and_dedups_and_handles_specials() {
+        let _test_guard = TEST_CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let ctx = egui::Context::default();
+        let hook = CaptureHook::start(ctx);
+        assert!(is_capturing());
+
+        assert!(on_window_key(WM_KEYDOWN, 0x7A, 0));
+        assert!(on_window_key(WM_KEYDOWN, 0x7A, 0));
+        assert_eq!(
+            hook.pop(),
+            Some(CaptureEvent::Combo { text: "F11".into(), mods: 0, vk: 0x7A })
+        );
+        assert_eq!(hook.pop(), None);
+        assert!(!hook.claim_fallback(0, 0x7A));
+        assert!(hook.claim_fallback(0, 0x7B));
+
+        assert!(on_window_key(WM_KEYDOWN, 0x7A, 1 << 30));
+        assert_eq!(hook.pop(), None);
+
+        assert!(on_window_key(WM_KEYUP, 0x2C, 0));
+        assert_eq!(
+            hook.pop(),
+            Some(CaptureEvent::Combo { text: "PrintScreen".into(), mods: 0, vk: 0x2C })
+        );
+
+        assert!(on_window_key(WM_SYSKEYDOWN, 0x79, 1 << 29));
+        assert_eq!(
+            hook.pop(),
+            Some(CaptureEvent::Combo { text: "Alt+F10".into(), mods: MOD_ALT.0, vk: 0x79 })
+        );
+
+        assert!(on_window_key(WM_KEYDOWN, b'A' as u32, 0));
+        assert_eq!(hook.pop(), Some(CaptureEvent::Invalid));
+
+        assert!(on_window_key(WM_KEYDOWN, 0x1B, 0));
+        assert_eq!(hook.pop(), Some(CaptureEvent::Cancel));
+
+        assert!(!on_window_key(WM_KEYDOWN, VK_CONTROL.0 as u32, 0));
+        assert!(!on_window_key(WM_SYSKEYDOWN, 0x73, 1 << 29));
+
+        drop(hook);
+        assert!(!is_capturing());
     }
 
     #[test]

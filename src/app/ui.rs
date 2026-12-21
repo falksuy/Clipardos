@@ -137,7 +137,6 @@ pub struct ClipardosApp {
     editor: Option<crate::editor::EditorApp>,
 
     capturing: Option<HotkeySlot>,
-    capturing_at: Instant,
 
     hotkey_note: Option<(String, bool)>,
     hotkey_suspend_at: Option<Instant>,
@@ -211,7 +210,6 @@ impl ClipardosApp {
             toast: None,
             editor: None,
             capturing: None,
-            capturing_at: Instant::now(),
             hotkey_note: None,
             hotkey_suspend_at: None,
             capture_hook: None,
@@ -362,7 +360,7 @@ impl ClipardosApp {
         }
         self.game = if juego.is_empty() { None } else { Some(juego) };
 
-        if self.page == Page::Keys && self.hotkey_status_at.is_none_or(|at| at.elapsed() > Duration::from_millis(700)) {
+        if self.page == Page::Keys && self.capturing.is_none() && self.hotkey_status_at.is_none_or(|at| at.elapsed() > Duration::from_millis(700)) {
             self.hotkey_status = crate::app::keys::status();
             self.hotkey_status_at = Some(Instant::now());
             ctx.request_repaint_after(Duration::from_millis(700));
@@ -633,6 +631,7 @@ impl eframe::App for ClipardosApp {
                 if host_vivo {
                     crate::app::mode::post_tray(crate::app::tray::WM_EXIT, 0);
                 }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
 
@@ -648,6 +647,9 @@ impl eframe::App for ClipardosApp {
 
         if self.capturing.is_some() && self.page != Page::Keys {
             self.end_hotkey_capture();
+        }
+        if let Some(hook) = self.capture_hook.as_ref() {
+            hook.set_focused(ctx.input(|i| i.focused));
         }
         self.capture_hotkey(ctx);
         self.poll(ctx);
@@ -1156,16 +1158,20 @@ impl ClipardosApp {
         }
         if reset {
             let base = Config::default();
-            if self.capturing.is_some() {
-                self.end_hotkey_capture();
-            }
             self.cfg.hotkey_save = base.hotkey_save;
             self.cfg.hotkey_record = base.hotkey_record;
             self.cfg.hotkey_pause_record = base.hotkey_pause_record;
             self.cfg.hotkey_stop_record = base.hotkey_stop_record;
             self.cfg.hotkey_buffer = base.hotkey_buffer;
             self.cfg.hotkey_mic = base.hotkey_mic;
-            self.changed = true;
+            self.cfg.normalize();
+            self.cfg.save();
+            crate::app::mode::post_tray(crate::app::tray::WM_RELOAD, 0);
+            self.last = self.cfg.clone();
+            self.changed = false;
+            if self.capturing.is_some() {
+                self.end_hotkey_capture();
+            }
             self.hotkey_status_at = Some(Instant::now() - Duration::from_millis(550));
             self.hotkey_note = Some((t("Se pusieron los atajos de fábrica.").into(), false));
         }
@@ -1181,9 +1187,9 @@ impl ClipardosApp {
 
     fn start_hotkey_capture(&mut self, slot: HotkeySlot) {
         self.capturing = Some(slot);
-        self.capturing_at = Instant::now();
         self.hotkey_suspend_at = Some(Instant::now());
         self.hotkey_note = None;
+        self.capture_hook = None;
         self.capture_hook = Some(crate::app::keys::CaptureHook::start(self.ctx.clone()));
         crate::app::mode::post_tray(crate::app::tray::WM_HOTKEY_SUSPEND, 1);
     }
@@ -1194,7 +1200,8 @@ impl ClipardosApp {
         self.capture_hook = None;
         if self.capturing.take().is_some() {
             crate::app::mode::post_tray(crate::app::tray::WM_HOTKEY_SUSPEND, 0);
-            self.hotkey_status_at = Some(Instant::now() - Duration::from_millis(550));
+            self.hotkey_status_at = Some(Instant::now() - Duration::from_millis(500));
+            self.ctx.request_repaint_after(Duration::from_millis(220));
         }
     }
 
@@ -1206,44 +1213,30 @@ impl ClipardosApp {
             self.hotkey_suspend_at = Some(Instant::now());
         }
 
-        if self.capturing_at.elapsed() < Duration::from_millis(120) {
-            if let Some(hook) = self.capture_hook.as_ref() {
-                while hook.pop().is_some() {}
-            }
-            ctx.request_repaint_after(Duration::from_millis(30));
-            return;
-        }
-        let hook_state = self.capture_hook.as_ref().map(|h| h.ready()).unwrap_or(2);
-        if hook_state == 0 {
-            ctx.request_repaint_after(Duration::from_millis(10));
-            return;
-        }
-        if hook_state == 1 {
-            let mut handled = false;
-            while let Some(ev) = self.capture_hook.as_ref().and_then(|h| h.pop()) {
-                handled = true;
-                match ev {
-                    crate::app::keys::CaptureEvent::Cancel => {
-                        self.end_hotkey_capture();
+        let mut handled = false;
+        while let Some(ev) = self.capture_hook.as_ref().and_then(|h| h.pop()) {
+            handled = true;
+            match ev {
+                crate::app::keys::CaptureEvent::Cancel => {
+                    self.end_hotkey_capture();
+                    return;
+                }
+                crate::app::keys::CaptureEvent::Invalid => {
+                    self.hotkey_note = Some((
+                        t("Esa tecla sola se comería la tecla en todo Windows: usá F1 a F24 o combiná con Ctrl, Alt o Shift.").into(),
+                        false,
+                    ));
+                }
+                crate::app::keys::CaptureEvent::Combo { text, mods, vk } => {
+                    self.try_apply_hotkey(slot, &text, mods, vk);
+                    if self.capturing.is_none() {
                         return;
-                    }
-                    crate::app::keys::CaptureEvent::Invalid => {
-                        self.hotkey_note = Some((
-                            t("Esa tecla sola se comería la tecla en todo Windows: usá F1 a F24 o combiná con Ctrl, Alt o Shift.").into(),
-                            false,
-                        ));
-                    }
-                    crate::app::keys::CaptureEvent::Combo { text, mods, vk } => {
-                        self.try_apply_hotkey(slot, &text, mods, vk);
-                        if self.capturing.is_none() {
-                            return;
-                        }
                     }
                 }
             }
-            if handled {
-                ctx.request_repaint();
-            }
+        }
+        if handled {
+            ctx.request_repaint();
             return;
         }
         enum Pick {
@@ -1255,7 +1248,7 @@ impl ClipardosApp {
         ctx.input(|i| {
             for event in &i.events {
                 if let egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } = event {
-                    if *key == egui::Key::Escape {
+                    if *key == egui::Key::Escape && !modifiers.any() {
                         pick = Some(Pick::Cancel);
                     } else {
                         pick = Some(match combo_text(*key, *modifiers) {
@@ -1268,7 +1261,11 @@ impl ClipardosApp {
             }
         });
         match pick {
-            Some(Pick::Cancel) => self.end_hotkey_capture(),
+            Some(Pick::Cancel) => {
+                if self.capture_hook.as_ref().is_none_or(|h| h.claim_fallback(0, 0x1B)) {
+                    self.end_hotkey_capture();
+                }
+            }
             Some(Pick::Invalid) => {
                 self.hotkey_note = Some((
                     t("Esa tecla sola se comería la tecla en todo Windows: usá F1 a F24 o combiná con Ctrl, Alt o Shift.").into(),
@@ -1278,29 +1275,33 @@ impl ClipardosApp {
             }
             Some(Pick::Taken(text)) => {
                 if let Some((mods, vk)) = crate::app::keys::parse(&text) {
-                    self.try_apply_hotkey(slot, &text, mods, vk);
+                    if self.capture_hook.as_ref().is_none_or(|h| h.claim_fallback(mods, vk)) {
+                        self.try_apply_hotkey(slot, &text, mods, vk);
+                    }
                 }
             }
-            None => ctx.request_repaint_after(Duration::from_millis(15)),
+            None => ctx.request_repaint_after(Duration::from_millis(30)),
         }
     }
 
     fn try_apply_hotkey(&mut self, slot: HotkeySlot, text: &str, mods: u32, vk: u32) {
-        if crate::app::host::running() && !crate::app::host::hotkeys_suspended() {
-            for _ in 0..24 {
-                std::thread::sleep(Duration::from_millis(5));
+        let mut probed = crate::app::keys::probe(mods, vk);
+        let clipardos_owns = HotkeySlot::ALL
+            .iter()
+            .any(|&other| crate::app::keys::parse(self.hotkey(other)) == Some((mods, vk)));
+        if !probed && crate::app::host::running() && !crate::app::host::hotkeys_suspended() {
+            for _ in 0..6 {
+                std::thread::sleep(Duration::from_millis(10));
                 if crate::app::host::hotkeys_suspended() {
                     break;
                 }
             }
+            probed = crate::app::keys::probe(mods, vk);
         }
-        let probed = crate::app::keys::probe(mods, vk);
         let clipardos_holding = !probed
+            && clipardos_owns
             && crate::app::host::running()
-            && !crate::app::host::hotkeys_suspended()
-            && HotkeySlot::ALL
-                .iter()
-                .any(|&other| crate::app::keys::parse(self.hotkey(other)) == Some((mods, vk)));
+            && !crate::app::host::hotkeys_suspended();
         if !probed && !clipardos_holding {
             self.hotkey_note = Some((
                 tf("El atajo {} está ocupado por otra aplicación.", &[&hotkey_pretty(text)]),
@@ -1314,8 +1315,9 @@ impl ClipardosApp {
 
     fn apply_hotkey(&mut self, slot: HotkeySlot, text: &str) {
         let mut note = None;
+        let target_parsed = crate::app::keys::parse(text);
         for other in HotkeySlot::ALL {
-            if other != slot && self.hotkey(other) == text {
+            if other != slot && same_hotkey(self.hotkey(other), text, target_parsed) {
                 *self.hotkey_mut(other) = String::new();
                 note = Some((
                     tf("«{}» quedó sin tecla porque usaba {}.", &[other.label(), &hotkey_pretty(text)]),
@@ -1324,7 +1326,11 @@ impl ClipardosApp {
             }
         }
         *self.hotkey_mut(slot) = text.to_string();
-        self.changed = true;
+        self.cfg.normalize();
+        self.cfg.save();
+        crate::app::mode::post_tray(crate::app::tray::WM_RELOAD, 0);
+        self.last = self.cfg.clone();
+        self.changed = false;
         self.end_hotkey_capture();
         self.hotkey_note = note;
     }
@@ -1856,15 +1862,33 @@ fn hotkey_pretty(text: &str) -> String {
     parts.join(" + ")
 }
 
+fn same_hotkey(existing: &str, incoming: &str, incoming_parsed: Option<(u32, u32)>) -> bool {
+    if existing.eq_ignore_ascii_case(incoming) {
+        return true;
+    }
+    incoming_parsed.is_some() && crate::app::keys::parse(existing) == incoming_parsed
+}
+
 fn key_name(key: egui::Key) -> Option<String> {
     let name = key.name();
-    let sirve = match name {
+    match name {
         "Left" | "Right" | "Up" | "Down" | "PageUp" | "PageDown" | "Home" | "End" | "Insert" | "Delete" | "Enter"
-        | "Backspace" | "Tab" | "Space" => true,
-        n if n.len() == 1 => n.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()),
-        n => f_key_number(n).is_some(),
-    };
-    sirve.then(|| name.to_string())
+        | "Backspace" | "Tab" | "Space" => Some(name.to_string()),
+        "Comma" => Some(",".into()),
+        "Period" => Some(".".into()),
+        "Minus" => Some("-".into()),
+        "Equals" | "Plus" => Some("=".into()),
+        "Semicolon" => Some(";".into()),
+        "Slash" => Some("/".into()),
+        "Backslash" => Some("\\".into()),
+        "OpenBracket" => Some("[".into()),
+        "CloseBracket" => Some("]".into()),
+        "Backtick" => Some("`".into()),
+        "Quote" => Some("'".into()),
+        n if n.len() == 1 && n.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) => Some(n.to_string()),
+        n if f_key_number(n).is_some() => Some(n.to_string()),
+        _ => None,
+    }
 }
 
 fn f_key_number(name: &str) -> Option<u32> {
@@ -1988,4 +2012,33 @@ fn load_github(ctx: &egui::Context, px: usize) -> Option<egui::TextureHandle> {
     let size = [image.width() as usize, image.height() as usize];
     let pixels = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
     Some(ctx.load_texture(format!("github-{px}"), pixels, egui::TextureOptions::NEAREST))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn egui_fallback_captures_punctuation_and_roundtrips_through_keys_parse() {
+        let ctrl = egui::Modifiers { ctrl: true, ..Default::default() };
+        for key in [
+            egui::Key::Comma,
+            egui::Key::Period,
+            egui::Key::Minus,
+            egui::Key::Plus,
+            egui::Key::Equals,
+            egui::Key::Semicolon,
+            egui::Key::Slash,
+            egui::Key::Backslash,
+            egui::Key::OpenBracket,
+            egui::Key::CloseBracket,
+            egui::Key::Backtick,
+            egui::Key::Quote,
+        ] {
+            let text = combo_text(key, ctrl).unwrap_or_else(|| panic!("missing combo_text for {key:?}"));
+            assert!(crate::app::keys::parse(&text).is_some(), "keys::parse failed for {text}");
+        }
+        assert!(same_hotkey("ctrl + f7", "Ctrl+F7", crate::app::keys::parse("Ctrl+F7")));
+        assert!(!same_hotkey("F6", "F7", crate::app::keys::parse("F7")));
+    }
 }
