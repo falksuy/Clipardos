@@ -97,6 +97,14 @@ impl Wgc {
         self.closed.load(Ordering::Relaxed)
     }
 
+    pub fn set_cursor(&mut self, cursor: bool) {
+        if self.cursor == cursor {
+            return;
+        }
+        self.cursor = cursor;
+        let _ = self.session.SetIsCursorCaptureEnabled(cursor);
+    }
+
     pub fn poll(&mut self) -> Result<bool> {
         let mut nuevo = false;
         unsafe {

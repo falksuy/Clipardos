@@ -34,8 +34,8 @@ Grabador de repetición para Windows desarrollado en Rust, priorizando el menor 
 | Acción | Tecla |
 |---|---|
 | Guardar clip | `Ctrl+Shift+S` |
-| Empezar o terminar una grabación | `F7` |
-| Pausar o reanudar la grabación | `F9` |
+| Empezar o terminar una grabación | `Ctrl+F7` |
+| Pausar o reanudar la grabación | `Ctrl+F9` |
 | Terminar la grabación | `Shift+F7` |
 | Activar o pausar el búfer | `Ctrl+PageUp` |
 | Micrófono | `Ctrl+PageDown` |

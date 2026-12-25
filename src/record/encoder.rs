@@ -83,11 +83,7 @@ impl Encoder {
             let api = mft.cast::<ICodecAPI>().ok();
             if let Some(api) = &api {
                 let target = bitrate;
-                let max = if config.rate_control == RateControl::Cbr {
-                    bitrate
-                } else {
-                    bitrate.saturating_mul(2).min(300_000_000)
-                };
+                let max = peak_bitrate(bitrate, config.rate_control);
                 let mode = if config.rate_control == RateControl::Cbr {
                     eAVEncCommonRateControlMode_CBR
                 } else {
@@ -496,9 +492,24 @@ fn parameter_sets(data: &[u8]) -> Option<Vec<u8>> {
     Some(result)
 }
 
+fn peak_bitrate(bitrate: u32, rate_control: RateControl) -> u32 {
+    if rate_control == RateControl::Cbr {
+        bitrate
+    } else {
+        (bitrate.saturating_mul(3) / 2).min(300_000_000)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peak_bitrate_respects_cbr_and_caps_vbr() {
+        assert_eq!(peak_bitrate(16_000_000, RateControl::Cbr), 16_000_000);
+        assert_eq!(peak_bitrate(16_000_000, RateControl::Vbr), 24_000_000);
+        assert_eq!(peak_bitrate(250_000_000, RateControl::Vbr), 300_000_000);
+    }
 
     #[test]
     fn detects_idr_and_extracts_sps_pps_without_allocation_mismatch() {

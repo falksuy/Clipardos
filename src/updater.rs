@@ -27,7 +27,7 @@ use windows::Win32::System::Threading::{
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
 };
 use windows::Win32::UI::Shell::{ShellExecuteExW, ShellExecuteW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
-use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
+use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_ICONWARNING, MB_OK, SW_HIDE, SW_SHOWNORMAL};
 
 const REPO_API: &str = "https://api.github.com/repos/falksuy/Clipardos/releases/latest";
 const USER_AGENT: &str = "Clipardos-Updater/1.0";
@@ -744,7 +744,7 @@ pub fn maybe_handle_cli() -> bool {
     let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args.iter().position(|a| a == "--copy-update") {
         if let (Some(staged), Some(target)) = (args.get(pos + 1), args.get(pos + 2)) {
-            let ok = copy_with_retry(Path::new(staged), Path::new(target)).is_ok();
+            let ok = replace_with_retry(Path::new(staged), Path::new(target)).is_ok();
             std::process::exit(if ok { 0 } else { 1 });
         }
         std::process::exit(1);
@@ -758,25 +758,76 @@ pub fn maybe_handle_cli() -> bool {
     false
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ApplyResult {
+    Replaced,
+    Cancelled,
+    Failed(String),
+}
+
+fn resolve_apply(
+    staged: &Path,
+    target: &Path,
+    replace_outcome: std::io::Result<()>,
+    elevate: impl FnOnce(&Path, &Path) -> Result<bool>,
+) -> ApplyResult {
+    match replace_outcome {
+        Ok(()) => ApplyResult::Replaced,
+        Err(err) if is_access_denied(&err) => match elevate(staged, target) {
+            Ok(true) => ApplyResult::Replaced,
+            Ok(false) => ApplyResult::Cancelled,
+            Err(elev_err) => ApplyResult::Failed(format!("{elev_err:#}")),
+        },
+        Err(err) => ApplyResult::Failed(format!("{err:#}")),
+    }
+}
+
+fn apply_update_with(
+    staged: &Path,
+    target: &Path,
+    elevate: impl FnOnce(&Path, &Path) -> Result<bool>,
+) -> ApplyResult {
+    resolve_apply(staged, target, replace_target(staged, target), elevate)
+}
+
+fn show_notice(message: &str, error: bool) {
+    let title = to_wide("Clipardos");
+    let body = to_wide(message);
+    let flags = MB_OK | if error { MB_ICONERROR } else { MB_ICONWARNING };
+    unsafe {
+        let _ = MessageBoxW(HWND::default(), PCWSTR(body.as_ptr()), PCWSTR(title.as_ptr()), flags);
+    }
+}
+
 fn apply_update_helper(staged: &Path, target: &Path) {
+    crate::i18n::aplicar(&crate::config::load());
     let lock = UpdateLock::acquire();
     wait_for_target_processes(target, Duration::from_secs(12));
-    let outcome = replace_target(staged, target);
-    let elevated = match &outcome {
-        Err(err) if is_access_denied(err) => run_elevated_copy(staged, target),
-        _ => Ok(false),
-    };
-    if let Err(err) = &outcome {
-        if !is_access_denied(err) {
-            crate::log::error(&format!("actualizador: no se pudo reemplazar ({err:#})"));
+    let outcome = apply_update_with(staged, target, run_elevated_copy);
+    drop(lock);
+    match outcome {
+        ApplyResult::Replaced => {
+            let _ = std::process::Command::new(target).spawn();
+        }
+        ApplyResult::Cancelled => {
+            crate::log::warn("actualizador: se canceló la elevación de permisos; no se aplicó la actualización");
+            show_notice(
+                crate::i18n::t("Actualización cancelada. No se otorgó permiso de administrador, así que se mantiene la versión actual."),
+                false,
+            );
+        }
+        ApplyResult::Failed(err) => {
+            crate::log::error(&format!("actualizador: no se pudo reemplazar ({err})"));
+            show_notice(
+                &crate::i18n::tf("No se pudo aplicar la actualización:\n{}\n\nSe mantiene la versión actual.", &[&err]),
+                true,
+            );
         }
     }
-    let _ = elevated;
-    drop(lock);
-    let _ = std::process::Command::new(target).spawn();
 }
 
 fn replace_target(staged: &Path, target: &Path) -> std::io::Result<()> {
+    let _ = fs::metadata(staged)?;
     if let Some(parent) = target.parent() {
         let probe = parent.join(format!(".clipardos-write-{}.tmp", std::process::id()));
         OpenOptions::new().write(true).create_new(true).open(&probe)?;
@@ -812,11 +863,13 @@ fn replace_target(staged: &Path, target: &Path) -> std::io::Result<()> {
     }
 }
 
-fn copy_with_retry(staged: &Path, target: &Path) -> std::io::Result<()> {
+fn replace_with_retry(staged: &Path, target: &Path) -> std::io::Result<()> {
     for attempt in 0..20 {
-        match fs::copy(staged, target) {
-            Ok(_) => return Ok(()),
-            Err(_) if attempt < 19 => std::thread::sleep(Duration::from_millis(150)),
+        match replace_target(staged, target) {
+            Ok(()) => return Ok(()),
+            Err(err) if attempt < 19 && !is_access_denied_io(&err) => {
+                std::thread::sleep(Duration::from_millis(150));
+            }
             Err(err) => return Err(err),
         }
     }
@@ -1068,6 +1121,44 @@ mod tests {
         replace_target(&staged, &target).unwrap();
         assert_eq!(fs::read(&target).unwrap(), pe);
         assert!(!target.with_extension("exe.old").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn apply_update_reports_cancelled_and_failed_without_silent_success() {
+        let base = std::env::temp_dir().join(format!("clipardos-apply-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let staged = base.join("staged.exe");
+        let missing = base.join("missing.exe");
+        let target = base.join("Clipardos.exe");
+        fs::write(&staged, b"NEW").unwrap();
+        fs::write(&target, b"OLD").unwrap();
+
+        assert!(matches!(
+            apply_update_with(&missing, &target, |_, _| Ok(false)),
+            ApplyResult::Failed(_)
+        ));
+        assert_eq!(fs::read(&target).unwrap(), b"OLD");
+
+        let denied = || Err(std::io::Error::from_raw_os_error(5));
+        assert_eq!(
+            resolve_apply(&staged, &target, denied(), |_, _| Ok(false)),
+            ApplyResult::Cancelled
+        );
+        assert_eq!(
+            resolve_apply(&staged, &target, denied(), |_, _| Ok(true)),
+            ApplyResult::Replaced
+        );
+        assert!(matches!(
+            resolve_apply(&staged, &target, denied(), |_, _| Err(anyhow!("uac err"))),
+            ApplyResult::Failed(msg) if msg.contains("uac err")
+        ));
+
+        replace_with_retry(&staged, &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"NEW");
 
         let _ = fs::remove_dir_all(&base);
     }

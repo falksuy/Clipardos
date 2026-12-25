@@ -214,5 +214,9 @@
  "Hay una versión nueva disponible: {}": "A new version is available: {}",
  "No se pudo comprobar actualizaciones: {}": "Could not check for updates: {}",
  "Buscar actualizaciones": "Check for updates",
- "El atajo {} está ocupado por otra aplicación.": "The shortcut {} is in use by another application."
+ "El atajo {} está ocupado por otra aplicación.": "The shortcut {} is in use by another application.",
+ "Actualización cancelada. No se otorgó permiso de administrador, así que se mantiene la versión actual.": "Update cancelled. Administrator permission was not granted, so the current version was kept.",
+ "No se pudo aplicar la actualización:\n{}\n\nSe mantiene la versión actual.": "Could not apply the update:\n{}\n\nThe current version was kept.",
+ "Restablecer por defecto": "Reset to defaults",
+ "Se restablecieron los ajustes por defecto.": "Default settings restored."
 }

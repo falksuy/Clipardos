@@ -1,6 +1,6 @@
 [package]
 name = "clipardos"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "Grabador de clips para Windows con captura y codificación en GPU"
 license = "GPL-3.0-or-later"

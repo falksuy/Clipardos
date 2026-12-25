@@ -1,5 +1,7 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -10,6 +12,7 @@ pub const MAX_SECONDS: u32 = 600;
 pub const MIN_SECONDS: u32 = 5;
 pub const MIN_MBPS: u32 = 1;
 pub const MAX_MBPS: u32 = 300;
+pub const DEFAULT_TEMPLATE: &str = "{game}_{date}_{time}";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CaptureMode {
@@ -109,9 +112,9 @@ impl Default for Config {
         Self {
             version: 2,
             seconds: 90,
-            bitrate_mbps: 30,
+            bitrate_mbps: 16,
             fps: 60,
-            resolution: 0,
+            resolution: 1080,
             custom_width: 1920,
             custom_height: 1080,
             capture_mode: CaptureMode::Screen,
@@ -123,21 +126,21 @@ impl Default for Config {
             encoder: EncoderChoice::Auto,
             rate_control: RateControl::Vbr,
             cq: 23,
-            keyframe_seconds: 1,
+            keyframe_seconds: 2,
             audio_bitrate_kbps: 160,
             game_audio: true,
             game_volume: 100,
             desktop_audio: true,
             desktop_volume: 100,
             desktop_device: String::new(),
-            mic_audio: false,
+            mic_audio: true,
             mic_volume: 100,
             mic_device: String::new(),
             output_dir: videos.join("Clipardos"),
-            filename_template: "Clipardos_{date}_{time}".into(),
+            filename_template: DEFAULT_TEMPLATE.into(),
             open_folder_after_save: false,
             subfolder_by_process: true,
-            sound_on_save: true,
+            sound_on_save: false,
             sound_kind: SoundKind::Modern,
             custom_sound: PathBuf::new(),
             hotkey_save: "Ctrl+Shift+S".into(),
@@ -159,10 +162,13 @@ impl Default for Config {
 
 impl Config {
     pub fn load() -> Self {
-        let path = config_path();
-        let text = match fs::read_to_string(&path) {
-            Ok(t) => t,
-            Err(_) => return Self::default(),
+        Self::load_from(&config_path())
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        let text = match read_config_text(path) {
+            Some(t) => t,
+            None => return Self::default(),
         };
         match serde_json::from_str::<Config>(text.trim_start_matches('\u{feff}')) {
             Ok(c) => {
@@ -172,7 +178,7 @@ impl Config {
             }
             Err(e) => {
                 log::warn(&format!("configuración inválida: {e}"));
-                let _ = fs::rename(&path, path.with_extension("json.bad"));
+                let _ = fs::rename(path, path.with_extension("json.bad"));
                 Self::default()
             }
         }
@@ -229,10 +235,10 @@ impl Config {
             self.output_dir = Config::default().output_dir;
         }
         if self.filename_template.trim().is_empty() {
-            self.filename_template = "Clipardos_{date}_{time}".into();
+            self.filename_template = DEFAULT_TEMPLATE.into();
         }
         if crate::app::keys::parse(&self.hotkey_save).is_none() {
-            self.hotkey_save = "F6".into();
+            self.hotkey_save = "Ctrl+Shift+S".into();
         }
         for key in [
             &mut self.hotkey_buffer,
@@ -303,29 +309,60 @@ fn even(v: u32) -> u32 {
     v & !1
 }
 
-pub fn write_atomic(path: &std::path::Path, text: &str) {
+fn read_config_text(path: &Path) -> Option<String> {
+    for attempt in 0..6 {
+        match fs::read_to_string(path) {
+            Ok(text) => return Some(text),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(err) if attempt == 5 => {
+                log::warn(&format!("no se pudo leer la configuración: {err}"));
+                return None;
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(12)),
+        }
+    }
+    None
+}
+
+pub fn write_atomic(path: &Path, text: &str) {
     let _ = write_atomic_bytes(path, text.as_bytes());
 }
 
-pub fn write_atomic_bytes(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+pub fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
     let ext = match path.extension().and_then(|e| e.to_str()) {
-        Some(prev) => format!("{prev}.tmp"),
-        None => "tmp".to_string(),
+        Some(prev) => format!("{prev}.{pid}.{seq}.tmp"),
+        None => format!("{pid}.{seq}.tmp"),
     };
     let temp = path.with_extension(ext);
-    let mut file = fs::OpenOptions::new().write(true).create(true).truncate(true).open(&temp)?;
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
     if let Err(err) = file.write_all(bytes).and_then(|_| file.sync_all()) {
         drop(file);
         let _ = fs::remove_file(&temp);
         return Err(err);
     }
     drop(file);
-    if let Err(err) = fs::rename(&temp, path) {
-        let _ = fs::remove_file(&temp);
-        return Err(err);
+    for attempt in 0..6 {
+        match fs::rename(&temp, path) {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if attempt < 5
+                    && (err.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(err.raw_os_error(), Some(5 | 32))) =>
+            {
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&temp);
+                return Err(err);
+            }
+        }
     }
-    Ok(())
+    let _ = fs::remove_file(&temp);
+    Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "rename failed"))
 }
 
 pub fn date_stamp() -> String {
@@ -439,5 +476,89 @@ mod tests {
         assert_eq!(cfg.video_size((0, 1080)), (2, 2));
         assert_eq!(cfg.video_size((2560, 1440)), (1920, 1080));
         assert_eq!(cfg.video_size((1080, 1920)), (1080, 1920));
+    }
+
+    #[test]
+    fn default_bitrate_fits_full_duration_in_ram_buffer() {
+        let cfg = Config::default();
+        assert_eq!(cfg.bitrate_mbps, 16);
+        assert_eq!(cfg.keyframe_seconds, 2);
+        assert_eq!(cfg.resolution, 1080);
+        assert!(cfg.mic_audio);
+        assert!(!cfg.sound_on_save);
+        assert_eq!(cfg.filename_template, "{game}_{date}_{time}");
+        assert_eq!(cfg.real_seconds(), cfg.seconds);
+    }
+
+    #[test]
+    fn concurrent_save_and_load_preserves_resolution_and_hotkeys() {
+        let dir = std::env::temp_dir().join(format!("clipardos-cfg-race-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings-rust.json");
+
+        let mut initial = Config::default();
+        initial.resolution = 1440;
+        initial.hotkey_save = "F6".into();
+        initial.hotkey_record = "F7".into();
+        let bytes = serde_json::to_vec_pretty(&initial).unwrap();
+        write_atomic_bytes(&path, &bytes).unwrap();
+
+        let shared_path = std::sync::Arc::new(path);
+        let mut handles = Vec::new();
+        for tid in 0..8 {
+            let p = shared_path.clone();
+            handles.push(std::thread::spawn(move || {
+                for step in 0..40 {
+                    let mut cfg = Config::default();
+                    cfg.resolution = 1440;
+                    cfg.hotkey_save = "F6".into();
+                    cfg.hotkey_record = "F7".into();
+                    cfg.mic_audio = (tid + step) % 2 == 0;
+                    let json = serde_json::to_vec_pretty(&cfg).unwrap();
+                    write_atomic_bytes(&p, &json).unwrap();
+                }
+            }));
+        }
+        for _ in 0..2 {
+            let p = shared_path.clone();
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..80 {
+                    let cfg = Config::load_from(&p);
+                    assert_eq!(cfg.resolution, 1440);
+                    assert_eq!(cfg.hotkey_save, "F6");
+                    assert_eq!(cfg.hotkey_record, "F7");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(!dir.join("settings-rust.json.bad").exists());
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_from_missing_and_invalid_behave_safely() {
+        let dir = std::env::temp_dir().join(format!("clipardos-cfg-load-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings-rust.json");
+
+        let missing = Config::load_from(&path);
+        assert_eq!(missing.resolution, 1080);
+
+        fs::write(&path, "{broken json").unwrap();
+        let invalid = Config::load_from(&path);
+        assert_eq!(invalid.resolution, 1080);
+        assert!(dir.join("settings-rust.json.bad").exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

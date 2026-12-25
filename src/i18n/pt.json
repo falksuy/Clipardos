@@ -214,5 +214,9 @@
  "Hay una versión nueva disponible: {}": "Uma nova versão está disponível: {}",
  "No se pudo comprobar actualizaciones: {}": "Não foi possível verificar atualizações: {}",
  "Buscar actualizaciones": "Procurar atualizações",
- "El atajo {} está ocupado por otra aplicación.": "O atalho {} está ocupado por outro aplicativo."
+ "El atajo {} está ocupado por otra aplicación.": "O atalho {} está ocupado por outro aplicativo.",
+ "Actualización cancelada. No se otorgó permiso de administrador, así que se mantiene la versión actual.": "Atualização cancelada. A permissão de administrador não foi concedida, então a versão atual foi mantida.",
+ "No se pudo aplicar la actualización:\n{}\n\nSe mantiene la versión actual.": "Não foi possível aplicar a atualização:\n{}\n\nA versão atual foi mantida.",
+ "Restablecer por defecto": "Restaurar padrões",
+ "Se restablecieron los ajustes por defecto.": "As configurações padrão foram restauradas."
 }

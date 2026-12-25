@@ -631,7 +631,9 @@ fn session(config: &mut Config, rx: &Receiver<Command>, notify: &Notify, reanuda
                     }
                 }
                 Ok(Command::Update(next)) => {
-
+                    if let Some(wgc) = wgc.as_mut() {
+                        wgc.set_cursor(next.capture_cursor);
+                    }
                     if next.buffer_disk != config.buffer_disk {
                         buffer = Buffer::new(&next);
                     }
@@ -662,7 +664,7 @@ fn session(config: &mut Config, rx: &Receiver<Command>, notify: &Notify, reanuda
         let nuevo = if let Some(wgc) = wgc.as_mut() {
             wgc.poll()?
         } else {
-            capture.poll()?
+            capture.poll(config.capture_cursor)?
         };
         if nuevo && wgc.is_some() {
             last_wgc_frame = now;

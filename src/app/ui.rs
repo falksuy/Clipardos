@@ -149,6 +149,8 @@ pub struct ClipardosApp {
 
     github_icon: Option<(egui::TextureHandle, usize)>,
     updater: Updater,
+    disk_mtime: Option<std::time::SystemTime>,
+    config_sync_at: Instant,
     ctx: egui::Context,
 }
 
@@ -157,6 +159,7 @@ impl ClipardosApp {
         theme::setup(&cc.egui_ctx);
         let _ = config::ensure_dirs();
         let cfg = Config::load();
+        let disk_mtime = config::config_mtime();
         log::set_enabled(cfg.logging);
         autostart::set(cfg.start_with_windows);
 
@@ -218,6 +221,8 @@ impl ClipardosApp {
             maximized: false,
             github_icon: None,
             updater: Updater::new(cc.egui_ctx.clone()),
+            disk_mtime,
+            config_sync_at: Instant::now(),
             ctx: cc.egui_ctx.clone(),
         };
         let _ = CONTEXT.set(cc.egui_ctx.clone());
@@ -308,6 +313,8 @@ impl ClipardosApp {
         self.screens_at = Instant::now() - Duration::from_secs(60);
         self.windows_at = Instant::now() - Duration::from_secs(60);
         self.clips_at = Instant::now() - Duration::from_secs(60);
+        self.sync_external_config();
+        self.config_sync_at = Instant::now();
         if self.updater.last_check.is_none_or(|t| t.elapsed() > Duration::from_secs(3600)) {
             self.updater.check_now();
         }
@@ -347,6 +354,10 @@ impl ClipardosApp {
         if self.updater.poll() {
             self.begin_update_restart(ctx);
             return;
+        }
+        if self.config_sync_at.elapsed() >= Duration::from_secs(1) {
+            self.config_sync_at = Instant::now();
+            self.sync_external_config();
         }
         if matches!(self.updater.state, UpdateState::Downloading(_) | UpdateState::Installing(_)) {
             ctx.request_repaint_after(Duration::from_millis(120));
@@ -438,18 +449,36 @@ impl ClipardosApp {
         }
     }
 
+    fn commit_config(&mut self) {
+        let autostart_changed = self.cfg.start_with_windows != self.last.start_with_windows;
+        self.cfg.normalize();
+        self.cfg.save();
+        self.disk_mtime = config::config_mtime();
+        crate::app::mode::post_tray(crate::app::tray::WM_RELOAD, 0);
+        if autostart_changed {
+            autostart::set(self.cfg.start_with_windows);
+        }
+        log::set_enabled(self.cfg.logging);
+        self.last = self.cfg.clone();
+        self.changed = false;
+    }
+
+    fn sync_external_config(&mut self) {
+        if self.changed || self.cfg != self.last || self.capturing.is_some() {
+            return;
+        }
+        let current_mtime = config::config_mtime();
+        if current_mtime.is_none() || current_mtime == self.disk_mtime {
+            return;
+        }
+        self.disk_mtime = current_mtime;
+        let fresh = Config::load();
+        let _ = apply_external_reload(&mut self.cfg, &mut self.last, self.changed, fresh);
+    }
+
     fn finish_frame(&mut self) {
         if self.changed || self.cfg != self.last {
-            let autostart_changed = self.cfg.start_with_windows != self.last.start_with_windows;
-            self.cfg.normalize();
-            self.cfg.save();
-            crate::app::mode::post_tray(crate::app::tray::WM_RELOAD, 0);
-            if autostart_changed {
-                autostart::set(self.cfg.start_with_windows);
-            }
-            log::set_enabled(self.cfg.logging);
-            self.last = self.cfg.clone();
-            self.changed = false;
+            self.commit_config();
         }
     }
 
@@ -922,9 +951,9 @@ impl ClipardosApp {
                         ui.set_width(half);
                         let rotulo = tf("Calidad · {} Mb/s", &[&cfg.bitrate_mbps.to_string()]);
                         theme::field(ui, &rotulo, |ui| {
-                            let mut quality = if cfg.bitrate_mbps <= 15 { 0 } else if cfg.bitrate_mbps <= 45 { 1 } else { 2 };
+                            let mut quality = if cfg.bitrate_mbps <= 11 { 0 } else if cfg.bitrate_mbps <= 25 { 1 } else { 2 };
                             if theme::seg(ui, &mut quality, &[(0, "Baja"), (1, "Media"), (2, "Alta")]) {
-                                cfg.bitrate_mbps = [10, 30, 60][quality as usize];
+                                cfg.bitrate_mbps = [8, 16, 35][quality as usize];
                             }
                         });
                     });
@@ -1164,11 +1193,7 @@ impl ClipardosApp {
             self.cfg.hotkey_stop_record = base.hotkey_stop_record;
             self.cfg.hotkey_buffer = base.hotkey_buffer;
             self.cfg.hotkey_mic = base.hotkey_mic;
-            self.cfg.normalize();
-            self.cfg.save();
-            crate::app::mode::post_tray(crate::app::tray::WM_RELOAD, 0);
-            self.last = self.cfg.clone();
-            self.changed = false;
+            self.commit_config();
             if self.capturing.is_some() {
                 self.end_hotkey_capture();
             }
@@ -1326,11 +1351,7 @@ impl ClipardosApp {
             }
         }
         *self.hotkey_mut(slot) = text.to_string();
-        self.cfg.normalize();
-        self.cfg.save();
-        crate::app::mode::post_tray(crate::app::tray::WM_RELOAD, 0);
-        self.last = self.cfg.clone();
-        self.changed = false;
+        self.commit_config();
         self.end_hotkey_capture();
         self.hotkey_note = note;
     }
@@ -1362,6 +1383,7 @@ impl ClipardosApp {
         let mut pick_sound = false;
         let mut test_sound = false;
         let mut open_logs = false;
+        let mut reset_defaults = false;
         {
             let cfg = &mut self.cfg;
             ui.columns(2, |cols| {
@@ -1375,7 +1397,7 @@ impl ClipardosApp {
                     ui.add_space(8.0);
                     theme::field(ui, "Nombre del archivo", |ui| {
                         let w = control_w(ui);
-                        ui.add_sized([w, 26.0], egui::TextEdit::singleline(&mut cfg.filename_template).hint_text("Clipardos_{date}_{time}"));
+                        ui.add_sized([w, 26.0], egui::TextEdit::singleline(&mut cfg.filename_template).hint_text(crate::config::DEFAULT_TEMPLATE));
                         ui.add_space(7.0);
 
                         ui.label(RichText::new(t("Lo que está entre llaves se completa solo con cada clip:")).size(11.5).color(theme::MUTED));
@@ -1520,7 +1542,7 @@ impl ClipardosApp {
                         ui.add_space(8.0);
                         theme::field(ui, "Bitrate", |ui| {
                             ui.horizontal(|ui| {
-                                ui.add_sized([ui.available_width() - 62.0, 24.0], egui::Slider::new(&mut cfg.bitrate_mbps, 5..=120).show_value(false));
+                                ui.add_sized([ui.available_width() - 62.0, 24.0], egui::Slider::new(&mut cfg.bitrate_mbps, 2..=120).show_value(false));
                                 ui.label(RichText::new(format!("{} Mb/s", cfg.bitrate_mbps)).size(12.5).color(theme::MUTED));
                             });
                         });
@@ -1588,7 +1610,18 @@ impl ClipardosApp {
         ui.add_space(14.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new(t("Clipardos · grabá, recortá y exportá en un solo lugar")).size(11.5).color(theme::MUTED));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if theme::button(ui, "Restablecer por defecto", theme::Kind::Ghost).clicked() {
+                    reset_defaults = true;
+                }
+            });
         });
+        if reset_defaults {
+            reset_general_defaults(&mut self.cfg);
+            crate::i18n::aplicar(&self.cfg);
+            self.changed = true;
+            self.toast = Some((t("Se restablecieron los ajustes por defecto.").into(), Instant::now()));
+        }
         if pick_folder {
             if let Some(dir) = rfd::FileDialog::new().set_directory(&self.cfg.output_dir).pick_folder() {
                 self.cfg.output_dir = dir;
@@ -1939,6 +1972,41 @@ fn sound_name(kind: SoundKind) -> &'static str {
     }
 }
 
+fn apply_external_reload(cfg: &mut Config, last: &mut Config, changed: bool, fresh: Config) -> bool {
+    if changed || *cfg != *last || fresh == *cfg {
+        return false;
+    }
+    *cfg = fresh;
+    *last = cfg.clone();
+    crate::i18n::aplicar(cfg);
+    log::set_enabled(cfg.logging);
+    true
+}
+
+fn reset_general_defaults(cfg: &mut Config) {
+    let base = Config::default();
+    cfg.filename_template = base.filename_template;
+    cfg.open_folder_after_save = base.open_folder_after_save;
+    cfg.sound_on_save = base.sound_on_save;
+    cfg.sound_kind = base.sound_kind;
+    cfg.custom_sound = base.custom_sound;
+    cfg.start_with_windows = base.start_with_windows;
+    cfg.close_to_tray = base.close_to_tray;
+    cfg.priority = base.priority;
+    cfg.language = base.language;
+    cfg.encoder = base.encoder;
+    cfg.rate_control = base.rate_control;
+    cfg.cq = base.cq;
+    cfg.keyframe_seconds = base.keyframe_seconds;
+    cfg.audio_bitrate_kbps = base.audio_bitrate_kbps;
+    cfg.capture_cursor = base.capture_cursor;
+    cfg.include_border = base.include_border;
+    cfg.subfolder_by_process = base.subfolder_by_process;
+    cfg.buffer_ram_mb = base.buffer_ram_mb;
+    cfg.buffer_disk = base.buffer_disk;
+    cfg.logging = base.logging;
+}
+
 fn encoder_name(choice: EncoderChoice) -> &'static str {
     match choice {
         EncoderChoice::Auto => "Automático",
@@ -2040,5 +2108,118 @@ mod tests {
         }
         assert!(same_hotkey("ctrl + f7", "Ctrl+F7", crate::app::keys::parse("Ctrl+F7")));
         assert!(!same_hotkey("F6", "F7", crate::app::keys::parse("F7")));
+
+        let mut cfg = Config {
+            seconds: 120,
+            resolution: 1440,
+            custom_width: 2560,
+            custom_height: 1440,
+            bitrate_mbps: 35,
+            capture_mode: CaptureMode::GamesOnly,
+            fps: 120,
+            monitor_device: "\\\\.\\DISPLAY1".into(),
+            window_handle: 1234,
+            window_title: "TestWindow".into(),
+            output_dir: PathBuf::from("example_clips"),
+            game_audio: false,
+            game_volume: 80,
+            desktop_audio: false,
+            desktop_volume: 70,
+            desktop_device: "out-dev".into(),
+            mic_audio: false,
+            mic_volume: 125,
+            mic_device: "mic-dev".into(),
+            filename_template: "custom_{date}".into(),
+            open_folder_after_save: true,
+            sound_on_save: true,
+            sound_kind: SoundKind::Hardware,
+            custom_sound: PathBuf::from("custom_alert.wav"),
+            start_with_windows: true,
+            close_to_tray: false,
+            priority: "Alta".into(),
+            language: "en".into(),
+            encoder: EncoderChoice::Nvenc,
+            rate_control: RateControl::Cbr,
+            cq: 15,
+            keyframe_seconds: 5,
+            audio_bitrate_kbps: 320,
+            capture_cursor: false,
+            include_border: true,
+            subfolder_by_process: false,
+            buffer_ram_mb: 1024,
+            buffer_disk: true,
+            logging: false,
+            hotkey_save: "F11".into(),
+            hotkey_record: "Ctrl+F11".into(),
+            ..Config::default()
+        };
+        reset_general_defaults(&mut cfg);
+        assert_eq!(cfg.seconds, 120);
+        assert_eq!(cfg.resolution, 1440);
+        assert_eq!(cfg.custom_width, 2560);
+        assert_eq!(cfg.custom_height, 1440);
+        assert_eq!(cfg.bitrate_mbps, 35);
+        assert_eq!(cfg.capture_mode, CaptureMode::GamesOnly);
+        assert_eq!(cfg.fps, 120);
+        assert_eq!(cfg.monitor_device, "\\\\.\\DISPLAY1");
+        assert_eq!(cfg.window_handle, 1234);
+        assert_eq!(cfg.window_title, "TestWindow");
+        assert_eq!(cfg.output_dir, PathBuf::from("example_clips"));
+        assert!(!cfg.game_audio);
+        assert_eq!(cfg.game_volume, 80);
+        assert!(!cfg.desktop_audio);
+        assert_eq!(cfg.desktop_volume, 70);
+        assert_eq!(cfg.desktop_device, "out-dev");
+        assert!(!cfg.mic_audio);
+        assert_eq!(cfg.mic_volume, 125);
+        assert_eq!(cfg.mic_device, "mic-dev");
+        assert_eq!(cfg.hotkey_save, "F11");
+        assert_eq!(cfg.hotkey_record, "Ctrl+F11");
+
+        assert_eq!(cfg.filename_template, "{game}_{date}_{time}");
+        assert!(!cfg.open_folder_after_save);
+        assert!(!cfg.sound_on_save);
+        assert_eq!(cfg.sound_kind, SoundKind::Modern);
+        assert_eq!(cfg.custom_sound, PathBuf::new());
+        assert!(!cfg.start_with_windows);
+        assert!(cfg.close_to_tray);
+        assert_eq!(cfg.priority, "Normal");
+        assert_eq!(cfg.language, "auto");
+        assert_eq!(cfg.encoder, EncoderChoice::Auto);
+        assert_eq!(cfg.rate_control, RateControl::Vbr);
+        assert_eq!(cfg.cq, 23);
+        assert_eq!(cfg.keyframe_seconds, 2);
+        assert_eq!(cfg.audio_bitrate_kbps, 160);
+        assert!(cfg.capture_cursor);
+        assert!(!cfg.include_border);
+        assert!(cfg.subfolder_by_process);
+        assert_eq!(cfg.buffer_ram_mb, 512);
+        assert!(!cfg.buffer_disk);
+        assert!(cfg.logging);
+    }
+
+    #[test]
+    fn external_reload_updates_clean_state_without_clobbering_pending_edits() {
+        let mut cfg = Config {
+            resolution: 1440,
+            hotkey_save: "F6".into(),
+            mic_audio: true,
+            ..Config::default()
+        };
+        let mut last = cfg.clone();
+        let disk = Config { mic_audio: false, ..cfg.clone() };
+        assert!(apply_external_reload(&mut cfg, &mut last, false, disk));
+        assert!(!cfg.mic_audio);
+        assert_eq!(cfg.resolution, 1440);
+        assert_eq!(cfg.hotkey_save, "F6");
+        assert_eq!(cfg, last);
+
+        cfg.resolution = 720;
+        let stale_disk = Config { resolution: 1440, ..last.clone() };
+        assert!(!apply_external_reload(&mut cfg, &mut last, false, stale_disk.clone()));
+        assert_eq!(cfg.resolution, 720);
+
+        cfg = last.clone();
+        assert!(!apply_external_reload(&mut cfg, &mut last, true, stale_disk));
     }
 }
